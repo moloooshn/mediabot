@@ -4,6 +4,7 @@ Run: uvicorn bot:app --host 0.0.0.0 --port $PORT
 """
 from __future__ import annotations
 
+import datetime
 import hmac
 import logging
 import os
@@ -48,6 +49,11 @@ if GATE_CHANNEL and not GATE_CHANNEL.startswith("@") and not GATE_CHANNEL.lstrip
 GATE_URL = os.getenv("CHANNEL_URL", "").strip()
 if not GATE_URL and GATE_CHANNEL.startswith("@"):
     GATE_URL = "https://t.me/" + GATE_CHANNEL.lstrip("@")
+
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "20"))
+QUOTA_OFFSET_HOURS = int(os.getenv("QUOTA_OFFSET_HOURS", "2"))
+USAGE: dict[int, tuple[str, int]] = {}
+USAGE_LOCK = threading.Lock()
 
 MEMBERSHIP: dict[int, tuple[Optional[bool], float]] = {}
 MEMBERSHIP_TTL = int(os.getenv("MEMBERSHIP_TTL_SECONDS", "600"))
@@ -150,7 +156,37 @@ def check_membership(user_id: int, fresh: bool = False) -> Optional[bool]:
 def send_gate(chat_id: int) -> None:
     markup = {"inline_keyboard": [[{"text": texts.GATE_BUTTON, "callback_data": "gate:check"}]]}
     body = texts.GATE.format(link=GATE_URL) if GATE_URL else texts.GATE_NO_LINK
-    TG.send_message(chat_id, body, reply_markup=markup)
+    try:
+        TG.send_message(chat_id, body, reply_markup=markup)
+    except TelegramError as exc:
+        log.warning("could not deliver gate message to %s: %s", chat_id, exc)
+
+
+def _today() -> str:
+    now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=QUOTA_OFFSET_HOURS)
+    return now.strftime("%Y-%m-%d")
+
+
+def quota_used(user_id: int) -> int:
+    with USAGE_LOCK:
+        day, count = USAGE.get(user_id, (_today(), 0))
+        if day != _today():
+            return 0
+        return count
+
+
+def quota_charge(user_id: int) -> None:
+    with USAGE_LOCK:
+        day, count = USAGE.get(user_id, (_today(), 0))
+        if day != _today():
+            count = 0
+        USAGE[user_id] = (_today(), count + 1)
+
+
+def quota_left(user_id: int) -> int:
+    if DAILY_LIMIT <= 0:
+        return 10 ** 9
+    return max(0, DAILY_LIMIT - quota_used(user_id))
 
 
 def _slot(user_id: int) -> bool:
@@ -313,6 +349,7 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
                 pass
 
         send_media(chat_id, medias, with_mp3_button=(mode != "audio"))
+        quota_charge(user_id)
         if status_id:
             TG.delete_message(chat_id, status_id)
         log.info(
@@ -364,6 +401,10 @@ def enqueue(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         if state is None and user_id not in GATE_WARNED:
             GATE_WARNED.add(user_id)
             TG.send_message(chat_id, texts.GATE_UNAVAILABLE)
+    if DAILY_LIMIT > 0 and quota_left(user_id) <= 0:
+        log.info("daily quota reached for user %s (%s/%s)", user_id, quota_used(user_id), DAILY_LIMIT)
+        TG.send_message(chat_id, texts.DAILY_LIMIT.format(limit=DAILY_LIMIT))
+        return
     if not _slot(user_id):
         TG.send_message(chat_id, texts.QUEUED.format(n=MAX_PER_USER))
         return
@@ -497,6 +538,7 @@ async def health():
         "service": "mediabot",
         "allowed_users": len(ALLOWED),
         "gate": GATE_CHANNEL or "off",
+        "daily_limit": DAILY_LIMIT,
         "workers": MAX_JOBS,
     })
 
