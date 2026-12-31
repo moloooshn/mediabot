@@ -41,6 +41,19 @@ for _part in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "").strip()):
     if _part.lstrip("-").isdigit():
         ALLOWED.add(int(_part))
 
+GATE_CHANNEL = (os.getenv("CHANNEL_ID", "").strip()
+                or os.getenv("CHANNEL_USERNAME", "").strip())
+if GATE_CHANNEL and not GATE_CHANNEL.startswith("@") and not GATE_CHANNEL.lstrip("-").isdigit():
+    GATE_CHANNEL = "@" + GATE_CHANNEL
+GATE_URL = os.getenv("CHANNEL_URL", "").strip()
+if not GATE_URL and GATE_CHANNEL.startswith("@"):
+    GATE_URL = "https://t.me/" + GATE_CHANNEL.lstrip("@")
+
+MEMBERSHIP: dict[int, tuple[Optional[bool], float]] = {}
+MEMBERSHIP_TTL = int(os.getenv("MEMBERSHIP_TTL_SECONDS", "600"))
+GATE_PENDING: dict[int, tuple[str, str]] = {}
+GATE_WARNED: set[int] = set()
+
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 SUPPORTED_HOSTS = (
     "youtube.com", "youtu.be", "youtube-nocookie.com",
@@ -99,6 +112,45 @@ def _recall(key: str) -> Optional[str]:
     with PENDING_LOCK:
         item = PENDING.get(key)
     return item[0] if item else None
+
+
+def gate_enabled() -> bool:
+    return bool(GATE_CHANNEL)
+
+
+def check_membership(user_id: int, fresh: bool = False) -> Optional[bool]:
+    """True = member, False = not a member, None = cannot verify (bot not admin)."""
+    now = time.time()
+    if not fresh:
+        cached = MEMBERSHIP.get(user_id)
+        if cached and now - cached[1] < MEMBERSHIP_TTL:
+            return cached[0]
+    try:
+        res = TG.call("getChatMember", chat_id=GATE_CHANNEL, user_id=user_id) or {}
+    except TelegramError as exc:
+        desc = exc.description.lower()
+        if "user not found" in desc or "participant" in desc:
+            MEMBERSHIP[user_id] = (False, now)
+            return False
+        log.error(
+            "subscription gate cannot verify membership on %s: %s "
+            "(add the bot as an admin of the channel; the gate stays open until then)",
+            GATE_CHANNEL, exc,
+        )
+        MEMBERSHIP[user_id] = (None, now)
+        return None
+    status = res.get("status", "")
+    member = status in ("creator", "administrator", "member") or (
+        status == "restricted" and bool(res.get("is_member"))
+    )
+    MEMBERSHIP[user_id] = (member, now)
+    return member
+
+
+def send_gate(chat_id: int) -> None:
+    markup = {"inline_keyboard": [[{"text": texts.GATE_BUTTON, "callback_data": "gate:check"}]]}
+    body = texts.GATE.format(link=GATE_URL) if GATE_URL else texts.GATE_NO_LINK
+    TG.send_message(chat_id, body, reply_markup=markup)
 
 
 def _slot(user_id: int) -> bool:
@@ -302,6 +354,15 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
 
 
 def enqueue(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "auto") -> None:
+    if gate_enabled():
+        state = check_membership(user_id)
+        if state is False:
+            GATE_PENDING[user_id] = (url, mode)
+            send_gate(chat_id)
+            return
+        if state is None and user_id not in GATE_WARNED:
+            GATE_WARNED.add(user_id)
+            TG.send_message(chat_id, texts.GATE_UNAVAILABLE)
     if not _slot(user_id):
         TG.send_message(chat_id, texts.QUEUED.format(n=MAX_PER_USER))
         return
@@ -325,6 +386,20 @@ def _handle_callback(cb: dict) -> None:
     chat_id = (cb.get("message") or {}).get("chat", {}).get("id")
     user_id = (cb.get("from") or {}).get("id") or chat_id
     if not chat_id:
+        return
+
+    if data == "gate:check":
+        state = check_membership(user_id, fresh=True)
+        if state:
+            TG.answer_callback(cb.get("id", ""), "تمام ✅")
+            pending = GATE_PENDING.pop(user_id, None)
+            if pending:
+                enqueue(chat_id, user_id, pending[0], pending[1])
+            else:
+                TG.send_message(chat_id, texts.GATE_OK)
+        else:
+            TG.answer_callback(cb.get("id", ""), "لسه مش مشترك")
+            TG.send_message(chat_id, texts.GATE_STILL)
         return
 
     if data.startswith("big:"):
@@ -420,13 +495,15 @@ async def health():
         "ok": True,
         "service": "mediabot",
         "allowed_users": len(ALLOWED),
+        "gate": GATE_CHANNEL or "off",
         "workers": MAX_JOBS,
     })
 
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    log.info("starting mediabot (token set: %s, allowed: %s)", bool(TOKEN), sorted(ALLOWED))
+    log.info("starting mediabot (token set: %s, allowed: %s, gate: %s)",
+             bool(TOKEN), sorted(ALLOWED), GATE_CHANNEL or "off")
     base = WEBHOOK_URL or PUBLIC_URL
     if not TOKEN:
         log.error("TELEGRAM_BOT_TOKEN is not set; bot will not answer")
