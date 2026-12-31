@@ -1,0 +1,532 @@
+"""Telegram webhook bot: send a link, get the media back.
+
+Run: uvicorn bot:app --host 0.0.0.0 --port $PORT
+"""
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+import random
+import re
+import shutil
+import string
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+import downloader as dl
+import texts
+from telegram_api import Telegram, TelegramError
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("mediabot")
+
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+MAX_JOBS = int(os.getenv("WORKERS", "2"))
+MAX_PER_USER = int(os.getenv("MAX_PER_USER", "2"))
+
+ALLOWED: set[int] = set()
+for _part in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "").strip()):
+    if _part.lstrip("-").isdigit():
+        ALLOWED.add(int(_part))
+
+GATE_CHANNEL = (os.getenv("CHANNEL_ID", "").strip()
+                or os.getenv("CHANNEL_USERNAME", "").strip())
+if GATE_CHANNEL and not GATE_CHANNEL.startswith("@") and not GATE_CHANNEL.lstrip("-").isdigit():
+    GATE_CHANNEL = "@" + GATE_CHANNEL
+GATE_URL = os.getenv("CHANNEL_URL", "").strip()
+if not GATE_URL and GATE_CHANNEL.startswith("@"):
+    GATE_URL = "https://t.me/" + GATE_CHANNEL.lstrip("@")
+
+MEMBERSHIP: dict[int, tuple[Optional[bool], float]] = {}
+MEMBERSHIP_TTL = int(os.getenv("MEMBERSHIP_TTL_SECONDS", "600"))
+GATE_PENDING: dict[int, tuple[str, str]] = {}
+GATE_WARNED: set[int] = set()
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+SUPPORTED_HOSTS = (
+    "youtube.com", "youtu.be", "youtube-nocookie.com",
+    "instagram.com", "instagr.am",
+    "tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+    "facebook.com", "fb.watch", "fb.com",
+    "twitter.com", "x.com",
+    "pinterest.com", "pin.it",
+    "snapchat.com", "reddit.com", "vimeo.com", "dailymotion.com",
+)
+
+TG = Telegram(TOKEN)
+UPDATES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="upd")
+JOBS = ThreadPoolExecutor(max_workers=MAX_JOBS, thread_name_prefix="job")
+
+USER_ACTIVE: dict[int, int] = {}
+USER_LOCK = threading.Lock()
+PENDING: dict[str, tuple[str, float]] = {}  # key -> (url, created_at)
+PENDING_LOCK = threading.Lock()
+
+app = FastAPI(title="mediabot", docs_url=None, redoc_url=None)
+
+
+# ------------------------------------------------------------------ helpers
+
+def extract_url(text: str) -> Optional[str]:
+    match = URL_RE.search(text or "")
+    if not match:
+        return None
+    return match.group(0).rstrip(").,،؛»\"")
+
+
+def is_supported(url: str) -> bool:
+    low = url.lower()
+    return any(host in low for host in SUPPORTED_HOSTS)
+
+
+def _human_size(num: int) -> str:
+    if num >= 1024 * 1024:
+        return f"{num / (1024 * 1024):.1f} ميجا"
+    return f"{max(1, num // 1024)} كيلو"
+
+
+def _remember(url: str) -> str:
+    key = "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+    with PENDING_LOCK:
+        now = time.time()
+        for k, (_, ts) in list(PENDING.items()):
+            if now - ts > 7200:
+                PENDING.pop(k, None)
+        PENDING[key] = (url, now)
+    return key
+
+
+def _recall(key: str) -> Optional[str]:
+    with PENDING_LOCK:
+        item = PENDING.get(key)
+    return item[0] if item else None
+
+
+def gate_enabled() -> bool:
+    return bool(GATE_CHANNEL)
+
+
+def check_membership(user_id: int, fresh: bool = False) -> Optional[bool]:
+    """True = member, False = not a member, None = cannot verify (bot not admin)."""
+    now = time.time()
+    if not fresh:
+        cached = MEMBERSHIP.get(user_id)
+        if cached and now - cached[1] < MEMBERSHIP_TTL:
+            return cached[0]
+    try:
+        res = TG.call("getChatMember", chat_id=GATE_CHANNEL, user_id=user_id) or {}
+    except TelegramError as exc:
+        desc = exc.description.lower()
+        if "user not found" in desc or "participant" in desc:
+            MEMBERSHIP[user_id] = (False, now)
+            return False
+        log.error(
+            "subscription gate cannot verify membership on %s: %s "
+            "(add the bot as an admin of the channel; the gate stays open until then)",
+            GATE_CHANNEL, exc,
+        )
+        MEMBERSHIP[user_id] = (None, now)
+        return None
+    status = res.get("status", "")
+    member = status in ("creator", "administrator", "member") or (
+        status == "restricted" and bool(res.get("is_member"))
+    )
+    MEMBERSHIP[user_id] = (member, now)
+    return member
+
+
+def send_gate(chat_id: int) -> None:
+    markup = {"inline_keyboard": [[{"text": texts.GATE_BUTTON, "callback_data": "gate:check"}]]}
+    body = texts.GATE.format(link=GATE_URL) if GATE_URL else texts.GATE_NO_LINK
+    try:
+        TG.send_message(chat_id, body, reply_markup=markup)
+    except TelegramError as exc:
+        log.warning("could not deliver gate message to %s: %s", chat_id, exc)
+
+
+def _slot(user_id: int) -> bool:
+    with USER_LOCK:
+        active = USER_ACTIVE.get(user_id, 0)
+        if active >= MAX_PER_USER:
+            return False
+        USER_ACTIVE[user_id] = active + 1
+        return True
+
+
+def _free(user_id: int) -> None:
+    with USER_LOCK:
+        USER_ACTIVE[user_id] = max(0, USER_ACTIVE.get(user_id, 1) - 1)
+
+
+# ------------------------------------------------------------------ sending
+
+def _human(num: int) -> str:
+    return _human_size(num) if num else "0"
+
+
+def send_media(chat_id: int, medias: list[dl.Media], with_mp3_button: bool = True) -> None:
+    videos = [m for m in medias if m.kind == "video"]
+    audios = [m for m in medias if m.kind == "audio"]
+    images = [m for m in medias if m.kind == "image"]
+    links = [m for m in medias if m.kind == "link"]
+
+    for media in links:
+        TG.send_message(
+            chat_id,
+            texts.DIRECT_LINK.format(limit=dl.TARGET_SEND_MB, url=media.direct_url),
+        )
+
+    if images:
+        caption = images[0].title
+        for start in range(0, len(images), 10):
+            chunk = images[start:start + 10]
+            try:
+                if len(chunk) == 1:
+                    TG.send_photo(chat_id, chunk[0].path, caption=caption if start == 0 else "")
+                else:
+                    TG.send_media_group(chat_id, [c.path for c in chunk],
+                                        caption=caption if start == 0 else "")
+            except TelegramError as exc:
+                log.warning("photo send failed (%s), falling back to document", exc)
+                for item in chunk:
+                    TG.send_document(chat_id, item.path, caption=item.title)
+
+    for media in audios:
+        TG.send_audio(chat_id, media.path, title=media.title, duration=media.duration)
+
+    for media in videos:
+        caption = media.title[:900]
+        if media.parts:
+            caption = texts.PART_NOTE.format(i=media.part, n=media.parts) + "\n" + caption
+        if media.compressed:
+            caption = texts.COMPRESSED_NOTE.format(
+                before=_human(media.original_size), after=_human(media.size),
+                limit=dl.TARGET_SEND_MB,
+            ) + "\n" + caption
+        markup = None
+        if with_mp3_button and media.source_url and media.part in (0, 1):
+            markup = {"inline_keyboard": [[{
+                "text": texts.MP3_BUTTON,
+                "callback_data": "mp3:" + _remember(media.source_url),
+            }]]}
+        try:
+            TG.send_video(
+                chat_id, media.path, caption=caption,
+                duration=media.duration, width=media.width, height=media.height,
+                reply_markup=markup,
+            )
+        except TelegramError as exc:
+            if "too big" in exc.description.lower() or exc.code == 413:
+                TG.send_message(chat_id, texts.TG_TOO_BIG)
+                continue
+            log.warning("sendVideo failed (%s), trying document", exc)
+            TG.send_document(chat_id, media.path, caption=caption)
+
+
+# ------------------------------------------------------------------ job
+
+def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "auto") -> None:
+    started_at = time.time()
+    status_id = None
+    workdir = None
+    try:
+        status = TG.send_message(chat_id, texts.FETCHING)
+        status_id = status.get("message_id")
+    except TelegramError as exc:
+        log.warning("cannot send status message: %s", exc)
+
+    last_edit = {"at": 0.0}
+
+    def progress(kind: str, pct: float, speed: str) -> None:
+        if not status_id:
+            return
+        if kind in ("compress", "split"):
+            template = texts.SPLITTING if kind == "split" else texts.COMPRESSING
+            try:
+                TG.edit_message(
+                    chat_id, status_id,
+                    template.format(size=_human(int(speed or 0))),
+                )
+            except TelegramError:
+                pass
+            return
+        now = time.time()
+        if now - last_edit["at"] < 4:
+            return
+        last_edit["at"] = now
+        label = "الصوت" if kind == "audio" else "الفيديو" if kind == "video" else "الصور"
+        speed_txt = f" · {speed}" if speed else ""
+        try:
+            TG.edit_message(chat_id, status_id,
+                            texts.DOWNLOADING.format(kind=label, pct=int(pct), speed=speed_txt))
+        except TelegramError:
+            pass
+
+    try:
+        if strategy == "auto":
+            try:
+                plan = dl.probe_plan(url)
+            except dl.UserError as exc:
+                plan = {}
+                log.info("probe failed for %s: %s", url, exc.ar)
+            est = int(plan.get("est_bytes") or 0)
+            if est > dl.MAX_UPLOAD_BYTES * 0.95 and not plan.get("multi"):
+                key = _remember(url)
+                _free(user_id)
+                markup = {"inline_keyboard": [[
+                    {"text": texts.SPLIT_BTN, "callback_data": f"big:split:{key}"},
+                    {"text": texts.COMPRESS_BTN, "callback_data": f"big:compress:{key}"},
+                ]]}
+                if status_id:
+                    try:
+                        TG.edit_message(
+                            chat_id, status_id,
+                            texts.BIG_CHOICE.format(size=_human(est)),
+                            reply_markup=markup,
+                        )
+                    except TelegramError:
+                        TG.send_message(chat_id, texts.BIG_CHOICE.format(size=_human(est)),
+                                        reply_markup=markup)
+                else:
+                    TG.send_message(chat_id, texts.BIG_CHOICE.format(size=_human(est)),
+                                    reply_markup=markup)
+                log.info("big file choice offered for %s (~%s MB)", url, est // (1024 * 1024))
+                return
+
+        medias = dl.fetch(url, mode=mode, progress=progress, strategy=strategy)
+        workdir = os.path.dirname(medias[0].path)
+
+        total = sum(m.size for m in medias)
+        if status_id:
+            try:
+                TG.edit_message(chat_id, status_id, texts.UPLOADING.format(size=_human_size(total)))
+            except TelegramError:
+                pass
+
+        send_media(chat_id, medias, with_mp3_button=(mode != "audio"))
+        if status_id:
+            TG.delete_message(chat_id, status_id)
+        log.info(
+            "delivered %s file(s) for %s (strategy=%s, parts=%s, compressed=%s, %ss)",
+            len(medias), url, strategy,
+            medias[0].parts if medias else 0,
+            any(m.compressed for m in medias),
+            int(time.time() - started_at),
+        )
+
+    except dl.UserError as exc:
+        log.info("user error for %s: %s | %s", url, exc.ar, exc.detail[:200])
+        msg = "❌ " + exc.ar
+        if status_id:
+            try:
+                TG.edit_message(chat_id, status_id, msg)
+            except TelegramError:
+                TG.send_message(chat_id, msg)
+        else:
+            TG.send_message(chat_id, msg)
+    except TelegramError as exc:
+        log.warning("telegram error for %s: %s", url, exc)
+        if status_id:
+            TG.delete_message(chat_id, status_id)
+        if "too big" in exc.description.lower():
+            TG.send_message(chat_id, texts.TG_TOO_BIG)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("unexpected failure for %s", url)
+        try:
+            TG.send_message(chat_id, texts.GENERIC_ERROR)
+        except TelegramError:
+            pass
+    finally:
+        _free(user_id)
+        if workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
+        elif os.getenv("TMPDIR"):
+            pass
+
+
+def enqueue(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "auto") -> None:
+    if gate_enabled():
+        state = check_membership(user_id)
+        if state is False:
+            GATE_PENDING[user_id] = (url, mode)
+            log.info("gate blocked user %s (not a member of %s) for %s", user_id, GATE_CHANNEL, url)
+            send_gate(chat_id)
+            return
+        if state is None and user_id not in GATE_WARNED:
+            GATE_WARNED.add(user_id)
+            TG.send_message(chat_id, texts.GATE_UNAVAILABLE)
+    if not _slot(user_id):
+        TG.send_message(chat_id, texts.QUEUED.format(n=MAX_PER_USER))
+        return
+    JOBS.submit(run_job, chat_id, user_id, url, mode, strategy)
+
+
+# ------------------------------------------------------------------ routing
+
+def handle_update(update: dict) -> None:
+    try:
+        if "callback_query" in update:
+            _handle_callback(update["callback_query"])
+        elif "message" in update:
+            _handle_message(update["message"])
+    except Exception:  # noqa: BLE001
+        log.exception("failed to route update")
+
+
+def _handle_callback(cb: dict) -> None:
+    data = cb.get("data") or ""
+    chat_id = (cb.get("message") or {}).get("chat", {}).get("id")
+    user_id = (cb.get("from") or {}).get("id") or chat_id
+    if not chat_id:
+        return
+
+    if data == "gate:check":
+        state = check_membership(user_id, fresh=True)
+        if state:
+            TG.answer_callback(cb.get("id", ""), "تمام ✅")
+            pending = GATE_PENDING.pop(user_id, None)
+            if pending:
+                enqueue(chat_id, user_id, pending[0], pending[1])
+            else:
+                TG.send_message(chat_id, texts.GATE_OK)
+        else:
+            TG.answer_callback(cb.get("id", ""), "لسه مش مشترك")
+            TG.send_message(chat_id, texts.GATE_STILL)
+        return
+
+    if data.startswith("big:"):
+        _, choice, key = (data.split(":", 2) + ["", ""])[:3]
+        url = _recall(key)
+        TG.answer_callback(cb.get("id", ""),
+                           texts.CHOSEN_SPLIT if choice == "split" else texts.CHOSEN_COMPRESS)
+        if ALLOWED and user_id not in ALLOWED:
+            TG.send_message(chat_id, texts.NOT_ALLOWED.format(user_id=user_id))
+            return
+        if not url:
+            TG.send_message(chat_id, "اللينك ده انتهت صلاحيته. ابعته تاني.")
+            return
+        enqueue(chat_id, user_id, url, "video", "split" if choice == "split" else "compress")
+        return
+
+    TG.answer_callback(cb.get("id", ""), "بجهّز الصوت...")
+    if not data.startswith("mp3:") or not chat_id:
+        return
+    if ALLOWED and user_id not in ALLOWED:
+        TG.send_message(chat_id, texts.NOT_ALLOWED.format(user_id=user_id))
+        return
+    url = _recall(data[4:])
+    if not url:
+        TG.send_message(chat_id, "اللينك ده انتهت صلاحيته. ابعته تاني مع /mp3.")
+        return
+    enqueue(chat_id, user_id, url, "audio")
+
+
+def _handle_message(msg: dict) -> None:
+    chat_id = msg.get("chat", {}).get("id")
+    user_id = (msg.get("from") or {}).get("id") or chat_id
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    if not chat_id:
+        return
+
+    if ALLOWED and user_id not in ALLOWED:
+        TG.send_message(chat_id, texts.NOT_ALLOWED.format(user_id=user_id))
+        return
+
+    lowered = text.lower()
+    command = lowered.split()[0].split("@")[0] if lowered.startswith("/") else ""
+
+    if command in ("/start", "/help"):
+        TG.send_message(chat_id, texts.START)
+        return
+    if command == "/id":
+        TG.send_message(chat_id, f"chat_id: {chat_id}\nuser_id: {user_id}")
+        return
+
+    mode = "video"
+    if command == "/mp3":
+        mode = "audio"
+        text = text[len(text.split()[0]):].strip()
+
+    url = extract_url(text)
+    if not url and msg.get("reply_to_message"):
+        url = extract_url((msg["reply_to_message"].get("text") or ""))
+        if url and mode == "video":
+            mode = "audio"
+
+    if not url:
+        TG.send_message(chat_id, texts.NO_URL)
+        return
+    if not is_supported(url):
+        TG.send_message(chat_id, texts.UNSUPPORTED)
+        return
+
+    enqueue(chat_id, user_id, url, mode)
+
+
+# ------------------------------------------------------------------ web app
+
+@app.post("/telegram")
+async def telegram_webhook(request: Request):
+    if SECRET:
+        got = request.headers.get("x-telegram-bot-api-secret-token", "")
+        if not hmac.compare_digest(got, SECRET):
+            log.warning("webhook call with bad secret from %s", request.client)
+            return JSONResponse({"ok": True})
+    try:
+        update = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"ok": True})
+    UPDATES.submit(handle_update, update)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/")
+@app.get("/healthz")
+async def health():
+    return JSONResponse({
+        "ok": True,
+        "service": "mediabot",
+        "allowed_users": len(ALLOWED),
+        "gate": GATE_CHANNEL or "off",
+        "workers": MAX_JOBS,
+    })
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    log.info("starting mediabot (token set: %s, allowed: %s, gate: %s)",
+             bool(TOKEN), sorted(ALLOWED), GATE_CHANNEL or "off")
+    base = WEBHOOK_URL or PUBLIC_URL
+    if not TOKEN:
+        log.error("TELEGRAM_BOT_TOKEN is not set; bot will not answer")
+        return
+    if not base:
+        log.warning("WEBHOOK_URL not set; skipping setWebhook (register it manually)")
+        return
+    target = base.rstrip("/") + "/telegram"
+    try:
+        me = TG.get_me()
+        log.info("bot identity: @%s", me.get("username"))
+        TG.set_webhook(target, SECRET)
+        info = TG.get_webhook_info()
+        log.info("webhook registered: %s (pending: %s)", info.get("url"), info.get("pending_update_count"))
+    except TelegramError as exc:
+        log.error("setWebhook failed: %s", exc)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8080")))
