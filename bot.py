@@ -117,10 +117,21 @@ def _free(user_id: int) -> None:
 
 # ------------------------------------------------------------------ sending
 
+def _human(num: int) -> str:
+    return _human_size(num) if num else "0"
+
+
 def send_media(chat_id: int, medias: list[dl.Media], with_mp3_button: bool = True) -> None:
     videos = [m for m in medias if m.kind == "video"]
     audios = [m for m in medias if m.kind == "audio"]
     images = [m for m in medias if m.kind == "image"]
+    links = [m for m in medias if m.kind == "link"]
+
+    for media in links:
+        TG.send_message(
+            chat_id,
+            texts.DIRECT_LINK.format(limit=dl.TARGET_SEND_MB, url=media.direct_url),
+        )
 
     if images:
         caption = images[0].title
@@ -142,8 +153,15 @@ def send_media(chat_id: int, medias: list[dl.Media], with_mp3_button: bool = Tru
 
     for media in videos:
         caption = media.title[:900]
+        if media.parts:
+            caption = texts.PART_NOTE.format(i=media.part, n=media.parts) + "\n" + caption
+        if media.compressed:
+            caption = texts.COMPRESSED_NOTE.format(
+                before=_human(media.original_size), after=_human(media.size),
+                limit=dl.TARGET_SEND_MB,
+            ) + "\n" + caption
         markup = None
-        if with_mp3_button and media.source_url:
+        if with_mp3_button and media.source_url and media.part in (0, 1):
             markup = {"inline_keyboard": [[{
                 "text": texts.MP3_BUTTON,
                 "callback_data": "mp3:" + _remember(media.source_url),
@@ -177,6 +195,16 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str) -> None:
 
     def progress(kind: str, pct: float, speed: str) -> None:
         if not status_id:
+            return
+        if kind in ("compress", "split"):
+            template = texts.SPLITTING if kind == "split" else texts.COMPRESSING
+            try:
+                TG.edit_message(
+                    chat_id, status_id,
+                    template.format(size=_human(int(speed or 0))),
+                )
+            except TelegramError:
+                pass
             return
         now = time.time()
         if now - last_edit["at"] < 4:

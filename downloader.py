@@ -4,6 +4,7 @@ Everything user-facing raises UserError with an Arabic message.
 """
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -15,6 +16,9 @@ import yt_dlp
 
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "48"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# compress down to this so the upload has headroom under Telegram's 50 MB bot limit
+TARGET_SEND_MB = int(os.getenv("TARGET_SEND_MB", "45"))
+TARGET_SEND_BYTES = TARGET_SEND_MB * 1024 * 1024
 MAX_ITEMS = int(os.getenv("MAX_ITEMS", "10"))
 MAX_DURATION_MIN = int(os.getenv("MAX_DURATION_MIN", "120"))
 COOKIES_FILE = os.getenv("YTDLP_COOKIES_FILE") or ""
@@ -37,16 +41,23 @@ class UserError(Exception):
 
 @dataclass
 class Media:
-    path: str
-    kind: str  # video | audio | image
+    path: str = ""
+    kind: str = "video"  # video | audio | image | link
     title: str = ""
     duration: int = 0
     width: int = 0
     height: int = 0
     source_url: str = ""
+    compressed: bool = False
+    original_size: int = 0
+    direct_url: str = ""
+    part: int = 0
+    parts: int = 0
 
     @property
     def size(self) -> int:
+        if not self.path:
+            return 0
         try:
             return os.path.getsize(self.path)
         except OSError:
@@ -228,29 +239,109 @@ def _probe_dims(path: str) -> tuple[int, int]:
 
 # ---------------------------------------------------------------- post-processing
 
-def shrink_video(src: str, out_path: str) -> str:
-    """Re-encode to fit under MAX_UPLOAD_BYTES by computing a bitrate budget."""
+def shrink_video(src: str, out_path: str, target_bytes: Optional[int] = None) -> str:
+    """Re-encode to fit under `target_bytes`, keeping the best resolution that fits.
+
+    One pass: CRF for quality, capped by a bitrate budget so the size is bounded.
+    Falls back to a tighter bitrate pass if the first result is still too big.
+    """
+    target = target_bytes or TARGET_SEND_BYTES
     duration = _duration_of(src) or 1
-    budget_bits = MAX_UPLOAD_BYTES * 8 * 0.88
-    total_kbps = max(180, int(budget_bits / duration / 1000))
-    audio_kbps = 96 if total_kbps > 400 else 64
+    _, height = _probe_dims(src)
+    total_kbps = int(target * 8 * 0.9 / duration / 1000)
+    audio_kbps = 96 if total_kbps > 500 else 64
     video_kbps = max(120, total_kbps - audio_kbps)
-    width, height = _probe_dims(src)
-    scale = "scale='min(1280,iw)':-2"
-    if height and height <= 720:
-        scale = "scale='min(960,iw)':-2"
-    cmd = [
-        FFMPEG, "-y", "-i", src, "-vf", scale,
-        "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "main", "-pix_fmt", "yuv420p",
-        "-b:v", f"{video_kbps}k", "-maxrate", f"{int(video_kbps * 1.25)}k",
-        "-bufsize", f"{video_kbps * 2}k",
-        "-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2",
-        "-movflags", "+faststart", out_path,
-    ]
-    subprocess.run(cmd, capture_output=True, timeout=1800, check=False)
-    if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+
+    # pick the largest resolution whose budget is still sane at that size
+    ladder = [(height or 1080, 1400), (720, 900), (480, 500), (360, 280), (240, 150)]
+    target_h = 240
+    for cap, min_kbps in ladder:
+        if video_kbps >= min_kbps and (not height or cap <= height):
+            target_h = cap
+            break
+
+    crf = 26 if video_kbps > 1200 else 28
+    scale = f"scale=-2:'min({target_h},ih)'"
+    attempts = [(crf, video_kbps), (30, int(video_kbps * 0.8))]
+
+    for idx, (q, kbps) in enumerate(attempts):
+        out = out_path if idx == 0 else out_path.replace(".mp4", f"_{idx}.mp4")
+        cmd = [
+            FFMPEG, "-y", "-i", src, "-vf", scale,
+            "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "main",
+            "-pix_fmt", "yuv420p", "-crf", str(q),
+            "-maxrate", f"{int(kbps * 1.15)}k", "-bufsize", f"{kbps * 2}k",
+            "-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2",
+            "-movflags", "+faststart", out,
+        ]
+        subprocess.run(cmd, capture_output=True, timeout=2400, check=False)
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            if os.path.getsize(out) <= target:
+                return out
+            out_path = out  # keep the smaller attempt as the fallback
+    if os.path.exists(out_path) and 0 < os.path.getsize(out_path) <= MAX_UPLOAD_BYTES:
         return out_path
-    raise UserError("الفيديو كبير ومقدرتش أصغّره. جرب جودة أقل أو فيديو أقصر.")
+    raise UserError("مقدرتش أضغط الفيديو لحد الحجم المسموح.")
+
+
+
+def split_video(src: str, workdir: str, target_bytes: Optional[int] = None,
+                max_parts: int = 12) -> list[str]:
+    """Cut a video into stream-copied parts (no re-encode, original quality).
+
+    Uses ffmpeg's segment muxer so the timeline is partitioned at keyframes
+    (no overlap, no duplicate frames). Retries with shorter segments if a part
+    still comes out over the upload limit.
+    """
+    target = target_bytes or TARGET_SEND_BYTES
+    size = os.path.getsize(src)
+    duration = _duration_of(src)
+    if not duration or duration <= 0:
+        raise UserError("مقدرتش أقيس مدة الفيديو عشان أقسّمه.")
+
+    est_parts = max(2, math.ceil(size / (target * 0.85)))
+    if est_parts > max_parts:
+        raise UserError("الفيديو كبير جدًا على التقسيم.")
+    seg = duration / est_parts
+
+    for _attempt in range(3):
+        for name in os.listdir(workdir):
+            if name.startswith("part_") and name.endswith(".mp4"):
+                try:
+                    os.remove(os.path.join(workdir, name))
+                except OSError:
+                    pass
+        pattern = os.path.join(workdir, "part_%02d.mp4")
+        cmd = [
+            FFMPEG, "-y", "-i", src, "-map", "0", "-c", "copy",
+            "-f", "segment", "-segment_time", f"{seg:.3f}",
+            "-reset_timestamps", "1", pattern,
+        ]
+        subprocess.run(cmd, capture_output=True, timeout=1800, check=False)
+        parts = sorted(
+            os.path.join(workdir, n) for n in os.listdir(workdir)
+            if n.startswith("part_") and n.endswith(".mp4") and os.path.getsize(os.path.join(workdir, n)) > 0
+        )
+        if len(parts) >= 2 and len(parts) <= max_parts and all(
+            os.path.getsize(p) <= MAX_UPLOAD_BYTES for p in parts
+        ):
+            return parts
+        seg *= 0.7
+
+    raise UserError("التقسيم من غير إعادة ترميز مش مظبوط على الملف ده.")
+
+
+def url_of(entry: dict) -> str:
+    return entry.get("webpage_url") or entry.get("original_url") or entry.get("url") or ""
+
+
+def direct_link(entry: dict) -> str:
+    """Best direct media URL from a yt-dlp entry, for sending instead of a file."""
+    formats = [f for f in (entry.get("formats") or []) if f.get("url")]
+    if not formats:
+        return entry.get("url") or ""
+    formats.sort(key=lambda f: ((f.get("height") or 0), (f.get("tbr") or 0)), reverse=True)
+    return formats[0]["url"]
 
 
 def shrink_audio(src: str, out_path: str, kbps: int = 96) -> str:
@@ -377,13 +468,51 @@ def _download_video(entry: dict, workdir: str, title: str, progress: ProgressCb)
     if not path:
         raise UserError("نزّلت الفيديو بس مقدرتش ألاقي الملف.")
 
-    if os.path.getsize(path) > MAX_UPLOAD_BYTES:
-        shrunk = os.path.join(workdir, "shrunk_" + os.path.basename(path))
-        path = shrink_video(path, shrunk)
-    if os.path.getsize(path) > MAX_UPLOAD_BYTES:
-        raise UserError(
-            f"الفيديو أكبر من {MAX_UPLOAD_MB} ميجا حتى بعد الضغط. جرّب رابط أقصر."
-        )
+    original_size = os.path.getsize(path)
+
+    # 1) big file -> cut into original-quality parts (stream copy, no re-encode)
+    if original_size > MAX_UPLOAD_BYTES:
+        if progress:
+            progress("split", 0, str(original_size))
+        try:
+            part_paths = split_video(path, workdir, TARGET_SEND_BYTES)
+            medias = []
+            for idx, part_path in enumerate(part_paths, start=1):
+                w, h = _probe_dims(part_path)
+                medias.append(Media(
+                    path=part_path, kind="video", title=title,
+                    duration=int(_duration_of(part_path) or 0),
+                    width=w, height=h, part=idx, parts=len(part_paths),
+                ))
+            return medias
+        except UserError:
+            pass
+
+        # 2) splitting failed -> compress
+        if progress:
+            progress("compress", 0, str(original_size))
+        try:
+            path = shrink_video(path, os.path.join(workdir, "shrunk.mp4"), TARGET_SEND_BYTES)
+            compressed = True
+        except UserError:
+            link = direct_link(entry)
+            if link:
+                return [Media(kind="link", title=title, direct_url=link, source_url=url_of(entry))]
+            raise
+
+        if os.path.getsize(path) > MAX_UPLOAD_BYTES:
+            link = direct_link(entry)
+            if link:
+                return [Media(kind="link", title=title, direct_url=link, source_url=url_of(entry))]
+            raise UserError(
+                f"الفيديو أكبر من {MAX_UPLOAD_MB} ميجا حتى بعد الضغط. جرّب رابط أقصر."
+            )
+        w, h = _probe_dims(path)
+        return [Media(
+            path=path, kind="video", title=title,
+            duration=int(_duration_of(path) or entry.get("duration") or 0),
+            width=w, height=h, compressed=True, original_size=original_size,
+        )]
 
     w, h = _probe_dims(path)
     return [Media(
