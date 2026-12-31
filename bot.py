@@ -353,8 +353,8 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         if status_id:
             TG.delete_message(chat_id, status_id)
         log.info(
-            "delivered %s file(s) for %s (strategy=%s, parts=%s, compressed=%s, %ss)",
-            len(medias), url, strategy,
+            "delivered %s file(s) to chat %s for %s (strategy=%s, parts=%s, compressed=%s, %ss)",
+            len(medias), chat_id, url, strategy,
             medias[0].parts if medias else 0,
             any(m.compressed for m in medias),
             int(time.time() - started_at),
