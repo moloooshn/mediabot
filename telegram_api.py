@@ -32,8 +32,9 @@ class Telegram:
     def call(self, method: str, files: Optional[dict] = None, timeout: int = 60, **params: Any) -> Any:
         url = f"{self.api_base}/bot{self.token}/{method}"
         payload = {k: v for k, v in params.items() if v is not None}
-        if isinstance(payload.get("reply_markup"), dict):
-            payload["reply_markup"] = json.dumps(payload["reply_markup"])
+        for json_key in ("reply_markup", "link_preview_options"):
+            if isinstance(payload.get(json_key), dict):
+                payload[json_key] = json.dumps(payload[json_key])
         for attempt in range(3):
             try:
                 if files:
