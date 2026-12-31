@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: mediabot
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: bash start.sh
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: ALLOWED_USER_IDS
+        sync: false
+      - key: MAX_UPLOAD_MB
+        value: "48"
+      - key: MAX_ITEMS
+        value: "10"
+      - key: MAX_DURATION_MIN
+        value: "120"
+      - key: WORKERS
+        value: "2"
+      - key: MAX_PER_USER
+        value: "2"
+      - key: UPDATE_YTDLP
+        value: "1"

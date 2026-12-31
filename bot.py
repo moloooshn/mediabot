@@ -1,0 +1,368 @@
+"""Telegram webhook bot: send a link, get the media back.
+
+Run: uvicorn bot:app --host 0.0.0.0 --port $PORT
+"""
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+import random
+import re
+import shutil
+import string
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+import downloader as dl
+import texts
+from telegram_api import Telegram, TelegramError
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("mediabot")
+
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+MAX_JOBS = int(os.getenv("WORKERS", "2"))
+MAX_PER_USER = int(os.getenv("MAX_PER_USER", "2"))
+
+ALLOWED: set[int] = set()
+for _part in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "").strip()):
+    if _part.lstrip("-").isdigit():
+        ALLOWED.add(int(_part))
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+SUPPORTED_HOSTS = (
+    "youtube.com", "youtu.be", "youtube-nocookie.com",
+    "instagram.com", "instagr.am",
+    "tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+    "facebook.com", "fb.watch", "fb.com",
+    "twitter.com", "x.com",
+    "pinterest.com", "pin.it",
+    "snapchat.com", "reddit.com", "vimeo.com", "dailymotion.com",
+)
+
+TG = Telegram(TOKEN)
+UPDATES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="upd")
+JOBS = ThreadPoolExecutor(max_workers=MAX_JOBS, thread_name_prefix="job")
+
+USER_ACTIVE: dict[int, int] = {}
+USER_LOCK = threading.Lock()
+PENDING: dict[str, tuple[str, float]] = {}  # key -> (url, created_at)
+PENDING_LOCK = threading.Lock()
+
+app = FastAPI(title="mediabot", docs_url=None, redoc_url=None)
+
+
+# ------------------------------------------------------------------ helpers
+
+def extract_url(text: str) -> Optional[str]:
+    match = URL_RE.search(text or "")
+    if not match:
+        return None
+    return match.group(0).rstrip(").,،؛»\"")
+
+
+def is_supported(url: str) -> bool:
+    low = url.lower()
+    return any(host in low for host in SUPPORTED_HOSTS)
+
+
+def _human_size(num: int) -> str:
+    if num >= 1024 * 1024:
+        return f"{num / (1024 * 1024):.1f} ميجا"
+    return f"{max(1, num // 1024)} كيلو"
+
+
+def _remember(url: str) -> str:
+    key = "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+    with PENDING_LOCK:
+        now = time.time()
+        for k, (_, ts) in list(PENDING.items()):
+            if now - ts > 7200:
+                PENDING.pop(k, None)
+        PENDING[key] = (url, now)
+    return key
+
+
+def _recall(key: str) -> Optional[str]:
+    with PENDING_LOCK:
+        item = PENDING.get(key)
+    return item[0] if item else None
+
+
+def _slot(user_id: int) -> bool:
+    with USER_LOCK:
+        active = USER_ACTIVE.get(user_id, 0)
+        if active >= MAX_PER_USER:
+            return False
+        USER_ACTIVE[user_id] = active + 1
+        return True
+
+
+def _free(user_id: int) -> None:
+    with USER_LOCK:
+        USER_ACTIVE[user_id] = max(0, USER_ACTIVE.get(user_id, 1) - 1)
+
+
+# ------------------------------------------------------------------ sending
+
+def send_media(chat_id: int, medias: list[dl.Media], with_mp3_button: bool = True) -> None:
+    videos = [m for m in medias if m.kind == "video"]
+    audios = [m for m in medias if m.kind == "audio"]
+    images = [m for m in medias if m.kind == "image"]
+
+    if images:
+        caption = images[0].title
+        for start in range(0, len(images), 10):
+            chunk = images[start:start + 10]
+            try:
+                if len(chunk) == 1:
+                    TG.send_photo(chat_id, chunk[0].path, caption=caption if start == 0 else "")
+                else:
+                    TG.send_media_group(chat_id, [c.path for c in chunk],
+                                        caption=caption if start == 0 else "")
+            except TelegramError as exc:
+                log.warning("photo send failed (%s), falling back to document", exc)
+                for item in chunk:
+                    TG.send_document(chat_id, item.path, caption=item.title)
+
+    for media in audios:
+        TG.send_audio(chat_id, media.path, title=media.title, duration=media.duration)
+
+    for media in videos:
+        caption = media.title[:900]
+        markup = None
+        if with_mp3_button and media.source_url:
+            markup = {"inline_keyboard": [[{
+                "text": texts.MP3_BUTTON,
+                "callback_data": "mp3:" + _remember(media.source_url),
+            }]]}
+        try:
+            TG.send_video(
+                chat_id, media.path, caption=caption,
+                duration=media.duration, width=media.width, height=media.height,
+                reply_markup=markup,
+            )
+        except TelegramError as exc:
+            if "too big" in exc.description.lower() or exc.code == 413:
+                TG.send_message(chat_id, texts.TG_TOO_BIG)
+                continue
+            log.warning("sendVideo failed (%s), trying document", exc)
+            TG.send_document(chat_id, media.path, caption=caption)
+
+
+# ------------------------------------------------------------------ job
+
+def run_job(chat_id: int, user_id: int, url: str, mode: str) -> None:
+    status_id = None
+    workdir = None
+    try:
+        status = TG.send_message(chat_id, texts.FETCHING)
+        status_id = status.get("message_id")
+    except TelegramError as exc:
+        log.warning("cannot send status message: %s", exc)
+
+    last_edit = {"at": 0.0}
+
+    def progress(kind: str, pct: float, speed: str) -> None:
+        if not status_id:
+            return
+        now = time.time()
+        if now - last_edit["at"] < 4:
+            return
+        last_edit["at"] = now
+        label = "الصوت" if kind == "audio" else "الفيديو" if kind == "video" else "الصور"
+        speed_txt = f" · {speed}" if speed else ""
+        try:
+            TG.edit_message(chat_id, status_id,
+                            texts.DOWNLOADING.format(kind=label, pct=int(pct), speed=speed_txt))
+        except TelegramError:
+            pass
+
+    try:
+        medias = dl.fetch(url, mode=mode, progress=progress)
+        workdir = os.path.dirname(medias[0].path)
+
+        total = sum(m.size for m in medias)
+        if status_id:
+            try:
+                TG.edit_message(chat_id, status_id, texts.UPLOADING.format(size=_human_size(total)))
+            except TelegramError:
+                pass
+
+        send_media(chat_id, medias, with_mp3_button=(mode != "audio"))
+        if status_id:
+            TG.delete_message(chat_id, status_id)
+
+    except dl.UserError as exc:
+        log.info("user error for %s: %s | %s", url, exc.ar, exc.detail[:200])
+        msg = "❌ " + exc.ar
+        if status_id:
+            try:
+                TG.edit_message(chat_id, status_id, msg)
+            except TelegramError:
+                TG.send_message(chat_id, msg)
+        else:
+            TG.send_message(chat_id, msg)
+    except TelegramError as exc:
+        log.warning("telegram error for %s: %s", url, exc)
+        if status_id:
+            TG.delete_message(chat_id, status_id)
+        if "too big" in exc.description.lower():
+            TG.send_message(chat_id, texts.TG_TOO_BIG)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("unexpected failure for %s", url)
+        try:
+            TG.send_message(chat_id, texts.GENERIC_ERROR)
+        except TelegramError:
+            pass
+    finally:
+        _free(user_id)
+        if workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
+        elif os.getenv("TMPDIR"):
+            pass
+
+
+def enqueue(chat_id: int, user_id: int, url: str, mode: str) -> None:
+    if not _slot(user_id):
+        TG.send_message(chat_id, texts.QUEUED.format(n=MAX_PER_USER))
+        return
+    JOBS.submit(run_job, chat_id, user_id, url, mode)
+
+
+# ------------------------------------------------------------------ routing
+
+def handle_update(update: dict) -> None:
+    try:
+        if "callback_query" in update:
+            _handle_callback(update["callback_query"])
+        elif "message" in update:
+            _handle_message(update["message"])
+    except Exception:  # noqa: BLE001
+        log.exception("failed to route update")
+
+
+def _handle_callback(cb: dict) -> None:
+    data = cb.get("data") or ""
+    chat_id = (cb.get("message") or {}).get("chat", {}).get("id")
+    user_id = (cb.get("from") or {}).get("id") or chat_id
+    TG.answer_callback(cb.get("id", ""), "بجهّز الصوت...")
+    if not data.startswith("mp3:") or not chat_id:
+        return
+    if ALLOWED and user_id not in ALLOWED:
+        TG.send_message(chat_id, texts.NOT_ALLOWED.format(user_id=user_id))
+        return
+    url = _recall(data[4:])
+    if not url:
+        TG.send_message(chat_id, "اللينك ده انتهت صلاحيته. ابعته تاني مع /mp3.")
+        return
+    enqueue(chat_id, user_id, url, "audio")
+
+
+def _handle_message(msg: dict) -> None:
+    chat_id = msg.get("chat", {}).get("id")
+    user_id = (msg.get("from") or {}).get("id") or chat_id
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    if not chat_id:
+        return
+
+    if ALLOWED and user_id not in ALLOWED:
+        TG.send_message(chat_id, texts.NOT_ALLOWED.format(user_id=user_id))
+        return
+
+    lowered = text.lower()
+    command = lowered.split()[0].split("@")[0] if lowered.startswith("/") else ""
+
+    if command in ("/start", "/help"):
+        TG.send_message(chat_id, texts.START)
+        return
+    if command == "/id":
+        TG.send_message(chat_id, f"chat_id: {chat_id}\nuser_id: {user_id}")
+        return
+
+    mode = "video"
+    if command == "/mp3":
+        mode = "audio"
+        text = text[len(text.split()[0]):].strip()
+
+    url = extract_url(text)
+    if not url and msg.get("reply_to_message"):
+        url = extract_url((msg["reply_to_message"].get("text") or ""))
+        if url and mode == "video":
+            mode = "audio"
+
+    if not url:
+        TG.send_message(chat_id, texts.NO_URL)
+        return
+    if not is_supported(url):
+        TG.send_message(chat_id, texts.UNSUPPORTED)
+        return
+
+    enqueue(chat_id, user_id, url, mode)
+
+
+# ------------------------------------------------------------------ web app
+
+@app.post("/telegram")
+async def telegram_webhook(request: Request):
+    if SECRET:
+        got = request.headers.get("x-telegram-bot-api-secret-token", "")
+        if not hmac.compare_digest(got, SECRET):
+            log.warning("webhook call with bad secret from %s", request.client)
+            return JSONResponse({"ok": True})
+    try:
+        update = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"ok": True})
+    UPDATES.submit(handle_update, update)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/")
+@app.get("/healthz")
+async def health():
+    return JSONResponse({
+        "ok": True,
+        "service": "mediabot",
+        "allowed_users": len(ALLOWED),
+        "workers": MAX_JOBS,
+    })
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    log.info("starting mediabot (token set: %s, allowed: %s)", bool(TOKEN), sorted(ALLOWED))
+    base = WEBHOOK_URL or PUBLIC_URL
+    if not TOKEN:
+        log.error("TELEGRAM_BOT_TOKEN is not set; bot will not answer")
+        return
+    if not base:
+        log.warning("WEBHOOK_URL not set; skipping setWebhook (register it manually)")
+        return
+    target = base.rstrip("/") + "/telegram"
+    try:
+        me = TG.get_me()
+        log.info("bot identity: @%s", me.get("username"))
+        TG.set_webhook(target, SECRET)
+        info = TG.get_webhook_info()
+        log.info("webhook registered: %s (pending: %s)", info.get("url"), info.get("pending_update_count"))
+    except TelegramError as exc:
+        log.error("setWebhook failed: %s", exc)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8080")))
