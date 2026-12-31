@@ -182,7 +182,8 @@ def send_media(chat_id: int, medias: list[dl.Media], with_mp3_button: bool = Tru
 
 # ------------------------------------------------------------------ job
 
-def run_job(chat_id: int, user_id: int, url: str, mode: str) -> None:
+def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "auto") -> None:
+    started_at = time.time()
     status_id = None
     workdir = None
     try:
@@ -219,7 +220,37 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str) -> None:
             pass
 
     try:
-        medias = dl.fetch(url, mode=mode, progress=progress)
+        if strategy == "auto":
+            try:
+                plan = dl.probe_plan(url)
+            except dl.UserError as exc:
+                plan = {}
+                log.info("probe failed for %s: %s", url, exc.ar)
+            est = int(plan.get("est_bytes") or 0)
+            if est > dl.MAX_UPLOAD_BYTES * 0.95 and not plan.get("multi"):
+                key = _remember(url)
+                _free(user_id)
+                markup = {"inline_keyboard": [[
+                    {"text": texts.SPLIT_BTN, "callback_data": f"big:split:{key}"},
+                    {"text": texts.COMPRESS_BTN, "callback_data": f"big:compress:{key}"},
+                ]]}
+                if status_id:
+                    try:
+                        TG.edit_message(
+                            chat_id, status_id,
+                            texts.BIG_CHOICE.format(size=_human(est)),
+                            reply_markup=markup,
+                        )
+                    except TelegramError:
+                        TG.send_message(chat_id, texts.BIG_CHOICE.format(size=_human(est)),
+                                        reply_markup=markup)
+                else:
+                    TG.send_message(chat_id, texts.BIG_CHOICE.format(size=_human(est)),
+                                    reply_markup=markup)
+                log.info("big file choice offered for %s (~%s MB)", url, est // (1024 * 1024))
+                return
+
+        medias = dl.fetch(url, mode=mode, progress=progress, strategy=strategy)
         workdir = os.path.dirname(medias[0].path)
 
         total = sum(m.size for m in medias)
@@ -232,6 +263,13 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str) -> None:
         send_media(chat_id, medias, with_mp3_button=(mode != "audio"))
         if status_id:
             TG.delete_message(chat_id, status_id)
+        log.info(
+            "delivered %s file(s) for %s (strategy=%s, parts=%s, compressed=%s, %ss)",
+            len(medias), url, strategy,
+            medias[0].parts if medias else 0,
+            any(m.compressed for m in medias),
+            int(time.time() - started_at),
+        )
 
     except dl.UserError as exc:
         log.info("user error for %s: %s | %s", url, exc.ar, exc.detail[:200])
@@ -263,11 +301,11 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str) -> None:
             pass
 
 
-def enqueue(chat_id: int, user_id: int, url: str, mode: str) -> None:
+def enqueue(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "auto") -> None:
     if not _slot(user_id):
         TG.send_message(chat_id, texts.QUEUED.format(n=MAX_PER_USER))
         return
-    JOBS.submit(run_job, chat_id, user_id, url, mode)
+    JOBS.submit(run_job, chat_id, user_id, url, mode, strategy)
 
 
 # ------------------------------------------------------------------ routing
@@ -286,6 +324,23 @@ def _handle_callback(cb: dict) -> None:
     data = cb.get("data") or ""
     chat_id = (cb.get("message") or {}).get("chat", {}).get("id")
     user_id = (cb.get("from") or {}).get("id") or chat_id
+    if not chat_id:
+        return
+
+    if data.startswith("big:"):
+        _, choice, key = (data.split(":", 2) + ["", ""])[:3]
+        url = _recall(key)
+        TG.answer_callback(cb.get("id", ""),
+                           texts.CHOSEN_SPLIT if choice == "split" else texts.CHOSEN_COMPRESS)
+        if ALLOWED and user_id not in ALLOWED:
+            TG.send_message(chat_id, texts.NOT_ALLOWED.format(user_id=user_id))
+            return
+        if not url:
+            TG.send_message(chat_id, "اللينك ده انتهت صلاحيته. ابعته تاني.")
+            return
+        enqueue(chat_id, user_id, url, "video", "split" if choice == "split" else "compress")
+        return
+
     TG.answer_callback(cb.get("id", ""), "بجهّز الصوت...")
     if not data.startswith("mp3:") or not chat_id:
         return

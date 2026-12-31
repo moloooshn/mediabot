@@ -361,6 +361,7 @@ def fetch(
     mode: str = "video",
     workdir: Optional[str] = None,
     progress: ProgressCb = None,
+    strategy: str = "auto",
 ) -> list[Media]:
     """Download `url`. mode: video | audio | auto.
 
@@ -380,7 +381,7 @@ def fetch(
 
     out: list[Media] = []
     for entry in entries:
-        out.extend(_one(entry, workdir, mode, progress))
+        out.extend(_one(entry, workdir, mode, progress, strategy))
 
     if not out:
         raise UserError("اللينك اتحمّل بس مفيش ملف نافع طلع منه.")
@@ -392,7 +393,47 @@ def fetch(
     return out
 
 
-def _one(entry: dict, workdir: str, mode: str, progress: ProgressCb) -> list[Media]:
+def probe_plan(url: str) -> dict:
+    """Look before downloading: title, duration and estimated size of the best pick.
+
+    Returns {} when the plan cannot be estimated. Raises UserError for a bad link.
+    """
+    workdir = tempfile.mkdtemp(prefix="mediabot-probe-")
+    try:
+        info = _extract(url, workdir)
+        entries = _entries(info)
+        if not entries:
+            return {}
+        if len(entries) > 1:
+            return {"multi": True, "count": len(entries), "title": info.get("title") or ""}
+        entry = entries[0]
+        ext = (entry.get("ext") or "").lower()
+        if ("." + ext) in IMAGE_EXTS:
+            return {"image": True, "title": entry.get("title") or ""}
+        duration = float(entry.get("duration") or 0)
+        cap = choose_height_cap(entry)
+        best_video = 0
+        best_audio = 0
+        for fmt in entry.get("formats") or []:
+            est = _estimate_bytes(fmt, duration) or 0
+            if fmt.get("vcodec") in (None, "none"):
+                if fmt.get("acodec") not in (None, "none"):
+                    best_audio = max(best_audio, est)
+                continue
+            if (fmt.get("height") or 0) <= cap:
+                best_video = max(best_video, est)
+        return {
+            "title": entry.get("title") or "",
+            "duration": duration,
+            "est_bytes": best_video + best_audio,
+            "height": cap,
+        }
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _one(entry: dict, workdir: str, mode: str, progress: ProgressCb,
+         strategy: str = "auto") -> list[Media]:
     ext = (entry.get("ext") or "").lower()
     has_video = entry.get("vcodec") not in (None, "none")
     has_audio = entry.get("acodec") not in (None, "none")
@@ -419,7 +460,7 @@ def _one(entry: dict, workdir: str, mode: str, progress: ProgressCb) -> list[Med
             f"الفيديو طويل ({int(duration // 60)} دقيقة). تليجرام بيسمح بـ {MAX_UPLOAD_MB} ميجا بس، "
             "فمش هينفع يتبعت كامل."
         )
-    return _download_video(entry, workdir, title, progress)
+    return _download_video(entry, workdir, title, progress, strategy)
 
 
 def _hooks(progress: ProgressCb, label: str) -> list:
@@ -448,7 +489,8 @@ def _hook(progress: ProgressCb, label: str):
     return _cb
 
 
-def _download_video(entry: dict, workdir: str, title: str, progress: ProgressCb) -> list[Media]:
+def _download_video(entry: dict, workdir: str, title: str, progress: ProgressCb,
+                    strategy: str = "auto") -> list[Media]:
     cap = choose_height_cap(entry)
     opts = _base_opts(workdir)
     opts.update({
@@ -471,7 +513,7 @@ def _download_video(entry: dict, workdir: str, title: str, progress: ProgressCb)
     original_size = os.path.getsize(path)
 
     # 1) big file -> cut into original-quality parts (stream copy, no re-encode)
-    if original_size > MAX_UPLOAD_BYTES:
+    if original_size > MAX_UPLOAD_BYTES and strategy in ("auto", "split"):
         if progress:
             progress("split", 0, str(original_size))
         try:
@@ -488,7 +530,8 @@ def _download_video(entry: dict, workdir: str, title: str, progress: ProgressCb)
         except UserError:
             pass
 
-        # 2) splitting failed -> compress
+    if original_size > MAX_UPLOAD_BYTES:
+        # 2) split failed or the user asked for compression -> compress
         if progress:
             progress("compress", 0, str(original_size))
         try:
