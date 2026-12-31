@@ -358,6 +358,7 @@ def enqueue(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         state = check_membership(user_id)
         if state is False:
             GATE_PENDING[user_id] = (url, mode)
+            log.info("gate blocked user %s (not a member of %s) for %s", user_id, GATE_CHANNEL, url)
             send_gate(chat_id)
             return
         if state is None and user_id not in GATE_WARNED:
