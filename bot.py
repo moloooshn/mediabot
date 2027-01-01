@@ -104,26 +104,44 @@ def keepalive_enabled() -> bool:
 
 
 def start_tiktok_selfcheck() -> None:
-    """One probe at boot so the log shows whether this host can reach the extractor."""
+    """Probe the public extractors at boot so the log shows what this host can reach."""
     target = os.getenv("TIKTOK_SELFCHECK_URL", "").strip()
     if not target:
         return
 
     def probe() -> None:
-        try:
-            data = dl._tiktok_public_info(target)
-            log.info("tiktok selfcheck[api] ok: %s image(s), music=%s, title=%r",
-                     len(data.get("images") or []), bool(dl._music_url(data)),
-                     (data.get("title") or "")[:40])
-        except Exception as exc:  # noqa: BLE001
-            log.warning("tiktok selfcheck[api] failed: %s", getattr(exc, "detail", str(exc))[:300])
-        try:
-            data = dl._tiktok_page_info(target)
-            log.info("tiktok selfcheck[page] ok: %s image(s), music=%s, title=%r",
-                     len(data.get("images") or []), bool(dl._music_url(data)),
-                     (data.get("title") or "")[:40])
-        except Exception as exc:  # noqa: BLE001
-            log.warning("tiktok selfcheck[page] failed: %s", getattr(exc, "detail", str(exc))[:400])
+        import json as _json
+        from urllib.parse import quote as _quote
+
+        mobile = {
+            "User-Agent": ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                           "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+                           "Mobile/15E148 Safari/604.1"),
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.tiktok.com/",
+            "Origin": "https://www.tiktok.com",
+        }
+        q = _quote(target, safe="")
+        tests = [
+            ("tikwm+fullheaders", "GET", f"https://www.tikwm.com/api/?url={q}", None),
+            ("douyin.wtf", "GET", f"https://api.douyin.wtf/api/hybrid/video_data?url={q}&minimal=true", None),
+            ("tiklydown", "GET", f"https://api.tiklydown.eu.org/api/download?url={q}", None),
+            ("tikmate", "POST", "https://api.tikmate.app/api/lookup", {"url": target}),
+            ("tiktok-oembed", "GET", f"https://www.tiktok.com/oembed?url={q}", None),
+        ]
+        for name, method, url, form in tests:
+            try:
+                if method == "POST":
+                    r = requests.post(url, data=form, timeout=20, headers=mobile)
+                else:
+                    r = requests.get(url, timeout=20, headers=mobile)
+                body = r.text or ""
+                snippet = body.strip().replace("\n", " ")[:90]
+                log.info("probe[%s] %s %s %s", name, r.status_code,
+                         r.headers.get("content-type", "?"), snippet)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("probe[%s] failed: %s", name, str(exc)[:160])
 
     threading.Thread(target=probe, name="tiktok-selfcheck", daemon=True).start()
 

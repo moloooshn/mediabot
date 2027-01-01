@@ -430,7 +430,7 @@ def _page_html(url: str) -> str:
         errors.append(f"yt-dlp: {len(html)} bytes without post data")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"yt-dlp: {exc}")
-    raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.", " | ".join(errors))
+    raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.", " | ".join(errors))
 
 
 def _tiktok_page_info(url: str) -> dict:
@@ -438,12 +438,12 @@ def _tiktok_page_info(url: str) -> dict:
     html = _page_html(url)
     match = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
     if not match:
-        raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.",
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
                         f"no rehydration blob in {len(html)} bytes")
     try:
         blob = json.loads(match.group(1))
     except ValueError as exc:
-        raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.", str(exc)) from exc
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.", str(exc)) from exc
     scope = blob.get("__DEFAULT_SCOPE__") or {}
     item = (((scope.get("webapp.video-detail") or {}).get("itemInfo") or {})
             .get("itemStruct") or {})
@@ -493,7 +493,7 @@ def _tiktok_public_info(url: str) -> dict:
         log.info("public extractor unusable, reading the tiktok page directly")
         return _tiktok_page_info(url)
     except UserError as exc:
-        raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي. جرّب تاني بعد شوية.",
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
                         detail + " | " + exc.detail) from exc
 
 
@@ -561,7 +561,7 @@ def _tiktok_fallback(url: str, workdir: str, mode: str, progress: ProgressCb,
 
     media_url = data.get("hdplay") or data.get("play") or data.get("wmplay")
     if not media_url:
-        raise UserError("تيك توك مش راضي يديني الفيديو ده دلوقتي. جرّب تاني بعد شوية.")
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.")
     if progress:
         progress("video", 0, "")
     video_path = _download_to(media_url, os.path.join(workdir, "tiktok.mp4"))
