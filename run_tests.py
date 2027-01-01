@@ -5,10 +5,12 @@ No network, no Telegram token needed.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
 import time
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -500,6 +502,145 @@ def t_quota_resets_next_day():
     assert botmod.quota_used(7) == 1
 
 
+def t_tiktok_jina_video_proxy():
+    old_get, old_api, old_hosts = dl.requests.get, dl.TIKWM_API, dl.TIKWM_HOSTS
+    calls = []
+    test_url = "https://vt.tiktok.com/example"
+    result_payload = {
+        "code": 0,
+        "msg": "success",
+        "data": {
+            "title": "public test",
+            "play": "https://cdn.example/video.mp4",
+            "music": "https://cdn.example/music.mp3",
+            "duration": 57,
+        },
+    }
+
+    class Response:
+        def __init__(self, status_code, text=""):
+            self.status_code = status_code
+            self.text = text
+
+        def json(self):
+            raise ValueError("not a direct JSON response")
+
+    def fake_get(request_url, **kwargs):
+        calls.append((request_url, kwargs))
+        if request_url.startswith("https://r.jina.ai/"):
+            return Response(200, "Title:\n\nURL Source: TikWM\n\nMarkdown Content:\n" + json.dumps(result_payload))
+        return Response(403)
+
+    try:
+        dl.requests.get = fake_get
+        dl.TIKWM_API = ""
+        dl.TIKWM_HOSTS = ("https://www.tikwm.com", "https://tikwm.com")
+        data = dl._tiktok_public_info(test_url)
+    finally:
+        dl.requests.get, dl.TIKWM_API, dl.TIKWM_HOSTS = old_get, old_api, old_hosts
+
+    jina_call = next((item for item in calls if item[0].startswith("https://r.jina.ai/")), None)
+    assert jina_call, calls
+    assert quote(test_url, safe="") in jina_call[0]
+    headers = jina_call[1]["headers"]
+    assert headers["DNT"] == "1" and headers["X-No-Cache"] == "true", headers
+    assert "Cookie" not in headers and "Authorization" not in headers, headers
+    assert data["play"] == "https://cdn.example/video.mp4"
+    assert data["music"] == "https://cdn.example/music.mp3"
+
+
+def t_tiktok_jina_images_and_music():
+    old_get, old_api, old_hosts = dl.requests.get, dl.TIKWM_API, dl.TIKWM_HOSTS
+    old_public, old_download, old_sniff = dl._tiktok_public_info, dl._download_to, dl._sniff_image
+    calls = []
+    test_url = "https://vt.tiktok.com/image-test"
+    result_payload = {
+        "code": 0,
+        "msg": "success",
+        "data": {
+            "title": "public image post",
+            "images": ["https://cdn.example/one.jpg", "https://cdn.example/two.jpg"],
+            "music": "https://cdn.example/music.mp3",
+        },
+    }
+
+    class Response:
+        def __init__(self, status_code, text=""):
+            self.status_code = status_code
+            self.text = text
+
+        def json(self):
+            raise ValueError("not a direct JSON response")
+
+    def fake_get(request_url, **kwargs):
+        calls.append(request_url)
+        if request_url.startswith("https://r.jina.ai/"):
+            return Response(200, "Title:\n\nURL Source: TikWM\n\nMarkdown Content:\n" + json.dumps(result_payload))
+        return Response(403)
+
+    def fake_download(_url, dest):
+        with open(dest, "wb") as fh:
+            fh.write(b"test")
+        return dest
+
+    try:
+        dl.requests.get = fake_get
+        dl.TIKWM_API = ""
+        dl.TIKWM_HOSTS = ("https://www.tikwm.com", "https://tikwm.com")
+        data = dl._tiktok_public_info(test_url)
+        dl._tiktok_public_info = lambda _url: data
+        dl._download_to = fake_download
+        dl._sniff_image = lambda path: path
+        result = dl._tiktok_fallback(test_url, tempfile.mkdtemp(), "video", None)
+    finally:
+        dl.requests.get, dl.TIKWM_API, dl.TIKWM_HOSTS = old_get, old_api, old_hosts
+        dl._tiktok_public_info, dl._download_to, dl._sniff_image = old_public, old_download, old_sniff
+
+    assert any(url.startswith("https://r.jina.ai/") for url in calls), calls
+    assert [media.kind for media in result] == ["image", "image", "audio"], result
+
+
+def t_tiktok_jina_rejects_non_json_without_second_fetch():
+    old_get, old_api, old_hosts, old_page = (
+        dl.requests.get, dl.TIKWM_API, dl.TIKWM_HOSTS, dl._tiktok_page_info
+    )
+    calls = []
+
+    class Response:
+        def __init__(self, status_code, text=""):
+            self.status_code = status_code
+            self.text = text
+
+        def json(self):
+            raise ValueError("not a direct JSON response")
+
+    def fake_get(request_url, **kwargs):
+        calls.append(request_url)
+        if request_url.startswith("https://r.jina.ai/"):
+            return Response(200, "Sign in to view this content")
+        return Response(403)
+
+    def forbidden_second_fetch(_url):
+        raise AssertionError("must stop after the proxy returns non-JSON content")
+
+    try:
+        dl.requests.get = fake_get
+        dl.TIKWM_API = ""
+        dl.TIKWM_HOSTS = ("https://www.tikwm.com", "https://tikwm.com")
+        dl._tiktok_page_info = forbidden_second_fetch
+        try:
+            dl._tiktok_public_info("https://vt.tiktok.com/private-test")
+        except dl.UserError:
+            pass
+        else:
+            raise AssertionError("non-JSON proxy response should be rejected")
+    finally:
+        dl.requests.get, dl.TIKWM_API, dl.TIKWM_HOSTS = old_get, old_api, old_hosts
+        dl._tiktok_page_info = old_page
+
+    assert sum(url.startswith("https://r.jina.ai/") for url in calls) == 1, calls
+
+
 def t_direct_link_pick():
     entry = {"url": "fallback", "formats": [
         {"url": "low", "height": 360, "tbr": 500},
@@ -603,6 +744,9 @@ TESTS = [
     ("gate verify button runs pending link", t_gate_verify_button_runs_pending),
     ("daily quota blocks after limit", t_daily_quota),
     ("quota resets on a new day", t_quota_resets_next_day),
+    ("TikTok Jina proxy parses public video + audio URLs", t_tiktok_jina_video_proxy),
+    ("TikTok Jina proxy preserves images + music", t_tiktok_jina_images_and_music),
+    ("TikTok Jina rejects non-JSON without another fetch", t_tiktok_jina_rejects_non_json_without_second_fetch),
     ("direct link pick", t_direct_link_pick),
     ("error translation", t_error_translation),
     ("url extraction", t_extract_url),
