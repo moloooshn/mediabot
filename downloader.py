@@ -404,21 +404,42 @@ def _music_url(data: dict) -> str:
     return ""
 
 
-def _tiktok_page_info(url: str) -> dict:
-    """Read the post straight from tiktok.com when the public API is unavailable."""
+def _page_html(url: str) -> str:
+    """Fetch the post page with plain HTTP first, then through yt-dlp's stack."""
+    errors = []
     try:
         resp = requests.get(url, timeout=25, headers={
             "User-Agent": UA_MOBILE,
             "Accept-Language": "en-US,en;q=0.9",
             "Referer": "https://www.tiktok.com/",
         })
+        if resp.status_code == 200 and "__UNIVERSAL_DATA_FOR_REHYDRATION__" in resp.text:
+            return resp.text
+        errors.append(f"requests: status {resp.status_code}, {len(resp.text or '')} bytes")
     except Exception as exc:  # noqa: BLE001
-        raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.", str(exc)) from exc
-    html = resp.text or ""
+        errors.append(f"requests: {exc}")
+    try:
+        opts = {"quiet": True, "no_warnings": True, "skip_download": True,
+                "http_headers": {"User-Agent": UA_MOBILE,
+                                 "Accept-Language": "en-US,en;q=0.9"}}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            handle = ydl.urlopen(url)
+            html = handle.read().decode("utf-8", "replace")
+        if "__UNIVERSAL_DATA_FOR_REHYDRATION__" in html:
+            return html
+        errors.append(f"yt-dlp: {len(html)} bytes without post data")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"yt-dlp: {exc}")
+    raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.", " | ".join(errors))
+
+
+def _tiktok_page_info(url: str) -> dict:
+    """Read the post straight from tiktok.com when the public API is unavailable."""
+    html = _page_html(url)
     match = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
     if not match:
         raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.",
-                        f"no rehydration blob (status {resp.status_code}, {len(html)} bytes)")
+                        f"no rehydration blob in {len(html)} bytes")
     try:
         blob = json.loads(match.group(1))
     except ValueError as exc:

@@ -112,11 +112,18 @@ def start_tiktok_selfcheck() -> None:
     def probe() -> None:
         try:
             data = dl._tiktok_public_info(target)
-            log.info("tiktok selfcheck ok: %s image(s), music=%s, title=%r",
+            log.info("tiktok selfcheck[api] ok: %s image(s), music=%s, title=%r",
                      len(data.get("images") or []), bool(dl._music_url(data)),
                      (data.get("title") or "")[:40])
         except Exception as exc:  # noqa: BLE001
-            log.warning("tiktok selfcheck failed: %s", getattr(exc, "detail", str(exc))[:300])
+            log.warning("tiktok selfcheck[api] failed: %s", getattr(exc, "detail", str(exc))[:300])
+        try:
+            data = dl._tiktok_page_info(target)
+            log.info("tiktok selfcheck[page] ok: %s image(s), music=%s, title=%r",
+                     len(data.get("images") or []), bool(dl._music_url(data)),
+                     (data.get("title") or "")[:40])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("tiktok selfcheck[page] failed: %s", getattr(exc, "detail", str(exc))[:400])
 
     threading.Thread(target=probe, name="tiktok-selfcheck", daemon=True).start()
 
