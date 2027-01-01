@@ -103,6 +103,24 @@ def keepalive_enabled() -> bool:
     return bool(PUBLIC_URL)
 
 
+def start_tiktok_selfcheck() -> None:
+    """One probe at boot so the log shows whether this host can reach the extractor."""
+    target = os.getenv("TIKTOK_SELFCHECK_URL", "").strip()
+    if not target:
+        return
+
+    def probe() -> None:
+        try:
+            data = dl._tiktok_public_info(target)
+            log.info("tiktok selfcheck ok: %s image(s), music=%s, title=%r",
+                     len(data.get("images") or []), bool(dl._music_url(data)),
+                     (data.get("title") or "")[:40])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("tiktok selfcheck failed: %s", getattr(exc, "detail", str(exc))[:300])
+
+    threading.Thread(target=probe, name="tiktok-selfcheck", daemon=True).start()
+
+
 def start_keepalive() -> None:
     if not keepalive_enabled():
         log.info("keepalive: off")
@@ -652,6 +670,7 @@ async def on_startup() -> None:
     except TelegramError as exc:
         log.error("setWebhook failed: %s", exc)
     start_keepalive()
+    start_tiktok_selfcheck()
 
 
 if __name__ == "__main__":

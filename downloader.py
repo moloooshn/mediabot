@@ -4,9 +4,12 @@ Everything user-facing raises UserError with an Arabic message.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
+import re
+import time
 import shutil
 import subprocess
 import tempfile
@@ -365,7 +368,12 @@ def shrink_audio(src: str, out_path: str, kbps: int = 96) -> str:
 # ------------------------------------------------------- tiktok public fallback
 
 TIKTOK_HOSTS = ("tiktok.com", "vt.tiktok.com", "vm.tiktok.com")
-TIKWM_API = os.getenv("TIKWM_API", "https://www.tikwm.com/api/?url=")
+TIKWM_HOSTS = tuple(
+    h.strip().rstrip("/")
+    for h in os.getenv("TIKWM_HOSTS", "https://www.tikwm.com,https://tikwm.com").split(",")
+    if h.strip()
+)
+TIKWM_API = os.getenv("TIKWM_API", "")  # optional single-host override
 UA_MOBILE = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
@@ -377,19 +385,95 @@ def is_tiktok(url: str) -> bool:
     return any(host == h or host.endswith("." + h) for h in TIKTOK_HOSTS)
 
 
+UA_DESKTOP = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0 Safari/537.36"
+)
+
+
+def _music_url(data: dict) -> str:
+    """The extractor gives music as a plain URL, and sometimes as an object."""
+    music = data.get("music")
+    if isinstance(music, dict):
+        return music.get("play") or music.get("playUrl") or ""
+    if isinstance(music, str):
+        return music
+    info = data.get("music_info")
+    if isinstance(info, dict):
+        return info.get("play") or ""
+    return ""
+
+
+def _tiktok_page_info(url: str) -> dict:
+    """Read the post straight from tiktok.com when the public API is unavailable."""
+    try:
+        resp = requests.get(url, timeout=25, headers={
+            "User-Agent": UA_MOBILE,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.tiktok.com/",
+        })
+    except Exception as exc:  # noqa: BLE001
+        raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.", str(exc)) from exc
+    html = resp.text or ""
+    match = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
+    if not match:
+        raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.",
+                        f"no rehydration blob (status {resp.status_code}, {len(html)} bytes)")
+    try:
+        blob = json.loads(match.group(1))
+    except ValueError as exc:
+        raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي.", str(exc)) from exc
+    scope = blob.get("__DEFAULT_SCOPE__") or {}
+    item = (((scope.get("webapp.video-detail") or {}).get("itemInfo") or {})
+            .get("itemStruct") or {})
+    images: list[str] = []
+    for entry in ((item.get("imagePost") or {}).get("images") or []):
+        urls = ((entry.get("imageURL") or {}).get("urlList") or [])
+        if urls:
+            images.append(urls[0])
+    video = ((item.get("video") or {}).get("playAddr") or "")
+    return {
+        "images": images,
+        "music": ((item.get("music") or {}).get("playUrl") or ""),
+        "title": item.get("desc") or "",
+        "play": video,
+        "hdplay": video,
+    }
+
+
 def _tiktok_public_info(url: str) -> dict:
     """Ask a public extractor for the media URLs (no account, no cookies)."""
+    hosts = [TIKWM_API.rstrip("/")] if TIKWM_API else list(TIKWM_HOSTS)
+    if not hosts:
+        hosts = ["https://www.tikwm.com/api/?url="]
+    detail = ""
+    for attempt in range(4):
+        host = hosts[attempt % len(hosts)]
+        endpoint = host if host.endswith("?url=") else host + "/api/?url="
+        headers = {
+            "User-Agent": UA_MOBILE if attempt % 2 == 0 else UA_DESKTOP,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.tikwm.com/",
+        }
+        try:
+            resp = requests.get(endpoint + quote(url, safe=""), timeout=25, headers=headers)
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            detail = f"{type(exc).__name__}: {exc} (status {getattr(locals().get('resp'), 'status_code', '?')})"
+            log.warning("tiktok public extractor attempt %s failed: %s", attempt + 1, detail)
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        if payload.get("code") == 0 and isinstance(payload.get("data"), dict):
+            return payload["data"]
+        detail = str(payload)[:200]
+        log.warning("tiktok public extractor attempt %s returned %s", attempt + 1, detail)
+        time.sleep(1.5)
     try:
-        resp = requests.get(TIKWM_API + quote(url, safe=""), timeout=25,
-                            headers={"User-Agent": UA_MOBILE})
-        payload = resp.json()
-    except Exception as exc:  # noqa: BLE001
-        raise UserError("تيك توك مش راضي يديني الفيديو ده دلوقتي. جرّب تاني بعد شوية.",
-                        str(exc)) from exc
-    if payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
-        raise UserError("تيك توك مش راضي يديني الفيديو ده دلوقتي. جرّب تاني بعد شوية.",
-                        str(payload)[:300])
-    return payload["data"]
+        log.info("public extractor unusable, reading the tiktok page directly")
+        return _tiktok_page_info(url)
+    except UserError as exc:
+        raise UserError("تيك توك مش راضي يديني المحتوى ده دلوقتي. جرّب تاني بعد شوية.",
+                        detail + " | " + exc.detail) from exc
 
 
 def _download_to(url: str, dest: str) -> str:
@@ -409,6 +493,30 @@ def _download_to(url: str, dest: str) -> str:
     return dest
 
 
+def _sniff_image(path: str) -> str:
+    """Telegram only accepts jpg/png/webp as photos: name the file by its real bytes."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return path
+    ext = ".jpg"
+    if head.startswith(b"\x89PNG"):
+        ext = ".png"
+    elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        ext = ".webp"
+    elif head[4:8] == b"ftyp" and b"heic" in head:
+        ext = ".heic"
+    if path.endswith(ext):
+        return path
+    target = os.path.splitext(path)[0] + ext
+    try:
+        os.replace(path, target)
+        return target
+    except OSError:
+        return path
+
+
 def _tiktok_fallback(url: str, workdir: str, mode: str, progress: ProgressCb,
                      strategy: str = "auto") -> list[Media]:
     data = _tiktok_public_info(url)
@@ -417,10 +525,17 @@ def _tiktok_fallback(url: str, workdir: str, mode: str, progress: ProgressCb,
     if images and mode != "audio":
         out: list[Media] = []
         for idx, img_url in enumerate(images[:MAX_ITEMS], start=1):
-            dest = os.path.join(workdir, f"img{idx}.jpg")
+            dest = os.path.join(workdir, f"img{idx:02d}.jpg")
             _download_to(img_url, dest)
-            out.append(Media(path=dest, kind="image", title=title))
+            out.append(Media(path=_sniff_image(dest), kind="image", title=title))
         if out:
+            music = _music_url(data)
+            if music:
+                try:
+                    audio_path = _download_to(music, os.path.join(workdir, "music.mp3"))
+                    out.append(Media(path=audio_path, kind="audio", title=title))
+                except UserError as exc:
+                    log.warning("tiktok music download failed: %s", exc.detail[:160])
             return out
 
     media_url = data.get("hdplay") or data.get("play") or data.get("wmplay")
@@ -431,8 +546,7 @@ def _tiktok_fallback(url: str, workdir: str, mode: str, progress: ProgressCb,
     video_path = _download_to(media_url, os.path.join(workdir, "tiktok.mp4"))
 
     if mode == "audio":
-        music = data.get("music")
-        music_url = music.get("play") if isinstance(music, dict) else None
+        music_url = _music_url(data)
         if music_url:
             try:
                 audio_path = _download_to(music_url, os.path.join(workdir, "tiktok.mp3"))
