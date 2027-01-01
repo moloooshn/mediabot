@@ -20,6 +20,8 @@ from typing import Optional
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+import requests
+
 import downloader as dl
 import texts
 from telegram_api import Telegram, TelegramError
@@ -74,6 +76,45 @@ SUPPORTED_HOSTS = (
 TG = Telegram(TOKEN)
 UPDATES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="upd")
 JOBS = ThreadPoolExecutor(max_workers=MAX_JOBS, thread_name_prefix="job")
+
+STARTED_AT = time.time()
+SEEN_UPDATES: set[int] = set()
+SEEN_LOCK = threading.Lock()
+SEEN_MAX = 5000
+
+
+def keepalive_enabled() -> bool:
+    """Self-ping so a free host never idles the service out from under the bot."""
+    flag = os.getenv("KEEPALIVE", "").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return False
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    return bool(PUBLIC_URL)
+
+
+def start_keepalive() -> None:
+    if not keepalive_enabled():
+        log.info("keepalive: off")
+        return
+    if not PUBLIC_URL:
+        log.warning("keepalive: no public URL, skipped")
+        return
+    interval = max(120, int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "600")))
+    url = PUBLIC_URL.rstrip("/") + "/healthz"
+
+    def loop() -> None:
+        while True:
+            time.sleep(interval)
+            try:
+                resp = requests.get(url, timeout=30)
+                log.info("keepalive ping -> %s", resp.status_code)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("keepalive ping failed: %s", exc)
+
+    threading.Thread(target=loop, name="keepalive", daemon=True).start()
+    log.info("keepalive: every %ss -> %s", interval, url)
+
 
 USER_ACTIVE: dict[int, int] = {}
 USER_LOCK = threading.Lock()
@@ -526,6 +567,17 @@ async def telegram_webhook(request: Request):
         update = await request.json()
     except Exception:  # noqa: BLE001
         return JSONResponse({"ok": True})
+    uid = update.get("update_id")
+    if isinstance(uid, int):
+        with SEEN_LOCK:
+            if uid in SEEN_UPDATES:
+                log.info("duplicate update %s ignored", uid)
+                return JSONResponse({"ok": True})
+            SEEN_UPDATES.add(uid)
+            if len(SEEN_UPDATES) > SEEN_MAX:
+                SEEN_UPDATES.clear()
+                SEEN_UPDATES.add(uid)
+    log.info("update %s accepted (%s)", uid, "callback" if "callback_query" in update else "message")
     UPDATES.submit(handle_update, update)
     return JSONResponse({"ok": True})
 
@@ -540,6 +592,8 @@ async def health():
         "gate": GATE_CHANNEL or "off",
         "daily_limit": DAILY_LIMIT,
         "workers": MAX_JOBS,
+        "keepalive": keepalive_enabled(),
+        "uptime_s": int(time.time() - STARTED_AT),
     })
 
 
@@ -558,11 +612,24 @@ async def on_startup() -> None:
     try:
         me = TG.get_me()
         log.info("bot identity: @%s", me.get("username"))
-        TG.set_webhook(target, SECRET)
+        try:
+            before = TG.get_webhook_info()
+            log.info("webhook before set: url=%s pending=%s last_error=%s",
+                     before.get("url") or "-",
+                     before.get("pending_update_count"),
+                     before.get("last_error_message") or "none")
+        except TelegramError as exc:
+            log.warning("getWebhookInfo (before) failed: %s", exc)
+        # drop_pending=False: a cold start must not throw away the message
+        # that just woke the service.
+        TG.set_webhook(target, SECRET, drop_pending=False)
         info = TG.get_webhook_info()
-        log.info("webhook registered: %s (pending: %s)", info.get("url"), info.get("pending_update_count"))
+        log.info("webhook registered: %s (pending: %s, last_error: %s, max_connections: %s)",
+                 info.get("url"), info.get("pending_update_count"),
+                 info.get("last_error_message") or "none", info.get("max_connections"))
     except TelegramError as exc:
         log.error("setWebhook failed: %s", exc)
+    start_keepalive()
 
 
 if __name__ == "__main__":

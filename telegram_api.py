@@ -171,13 +171,13 @@ class Telegram:
                     pass
 
     # -- setup -------------------------------------------------------
-    def set_webhook(self, url: str, secret: str = "") -> Any:
+    def set_webhook(self, url: str, secret: str = "", drop_pending: bool = False) -> Any:
         return self.call(
             "setWebhook",
             url=url,
             secret_token=secret or None,
             allowed_updates=["message", "callback_query"],
-            drop_pending_updates=True,
+            drop_pending_updates=drop_pending,
             max_connections=8,
         )
 

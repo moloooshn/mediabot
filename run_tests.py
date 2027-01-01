@@ -1,0 +1,619 @@
+"""Offline tests: routing, permissions, job flow, error messages, size logic.
+
+Run: python tests/run_tests.py
+No network, no Telegram token needed.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import bot as botmod  # noqa: E402
+import downloader as dl  # noqa: E402
+import texts  # noqa: E402
+from telegram_api import TelegramError  # noqa: E402
+
+PASS, FAIL = [], []
+
+
+def check(name: str, fn):
+    try:
+        fn()
+        PASS.append(name)
+        print(f"PASS  {name}")
+    except Exception as exc:  # noqa: BLE001
+        FAIL.append((name, exc))
+        print(f"FAIL  {name}: {exc!r}")
+
+
+class FakeTG:
+    def __init__(self):
+        self.calls = []
+        self._mid = 100
+
+    def _rec(self, name, **kw):
+        self.calls.append((name, kw))
+        self._mid += 1
+        return {"message_id": self._mid}
+
+    def send_message(self, chat_id, text, **kw):
+        return self._rec("send_message", chat_id=chat_id, text=text, **kw)
+
+    def edit_message(self, chat_id, message_id, text, **kw):
+        return self._rec("edit_message", chat_id=chat_id, text=text, **kw)
+
+    def delete_message(self, chat_id, message_id):
+        return self._rec("delete_message", chat_id=chat_id, message_id=message_id)
+
+    def answer_callback(self, cb_id, text=""):
+        return self._rec("answer_callback", text=text)
+
+    def send_video(self, chat_id, path, **kw):
+        return self._rec("send_video", chat_id=chat_id, path=path, **kw)
+
+    def send_audio(self, chat_id, path, **kw):
+        return self._rec("send_audio", chat_id=chat_id, path=path, **kw)
+
+    def send_photo(self, chat_id, path, **kw):
+        return self._rec("send_photo", chat_id=chat_id, path=path, **kw)
+
+    def send_media_group(self, chat_id, paths, **kw):
+        return self._rec("send_media_group", chat_id=chat_id, paths=paths, **kw)
+
+    def send_document(self, chat_id, path, **kw):
+        return self._rec("send_document", chat_id=chat_id, path=path, **kw)
+
+    def set_webhook(self, url="", secret="", drop_pending=True, **kw):
+        return self._rec("set_webhook", url=url, secret=secret, drop_pending=drop_pending)
+
+    def get_me(self):
+        return {"username": "testbot"}
+
+    def get_webhook_info(self):
+        return {"url": "https://example.test/telegram", "pending_update_count": 0}
+
+    member_status = "member"
+    member_error = None
+    member_calls = 0
+
+    def call(self, method, files=None, timeout=60, **params):
+        if method == "getChatMember":
+            FakeTG.member_calls += 1
+            if FakeTG.member_error:
+                raise TelegramError(method, FakeTG.member_error, 400)
+            return {"status": FakeTG.member_status, "user": {"id": params.get("user_id")}}
+        return self._rec(method, **params)
+
+    def texts_of(self, kind=None):
+        return [c[1].get("text", "") for c in self.calls if kind is None or c[0] == kind]
+
+
+def fresh_bot(allowed=()):
+    dl.probe_plan = lambda url: {}
+    botmod.TG = FakeTG()
+    botmod.GATE_CHANNEL = ""
+    botmod.MEMBERSHIP.clear()
+    botmod.GATE_PENDING.clear()
+    botmod.GATE_WARNED.clear()
+    FakeTG.member_status = "member"
+    FakeTG.member_error = None
+    FakeTG.member_calls = 0
+    botmod.ALLOWED = set(allowed)
+    botmod.USER_ACTIVE.clear()
+    botmod.PENDING.clear()
+    return botmod.TG
+
+
+def make_msg(text, user_id=7, chat_id=7, reply=None):
+    msg = {
+        "message_id": 1,
+        "chat": {"id": chat_id},
+        "from": {"id": user_id},
+        "text": text,
+    }
+    if reply:
+        msg["reply_to_message"] = {"text": reply}
+    return msg
+
+
+def tmp_video(seconds=2, size="320x240"):
+    path = os.path.join(tempfile.mkdtemp(), "sample.mp4")
+    os.system(
+        f"ffmpeg -y -loglevel error -f lavfi -i testsrc=size={size}:rate=15 -t {seconds} "
+        f"-c:v libx264 -pix_fmt yuv420p '{path}'"
+    )
+    return path
+
+
+# ------------------------------------------------------------------ tests
+
+def t_start():
+    tg = fresh_bot()
+    botmod.handle_update({"message": make_msg("/start")})
+    assert texts.START in tg.texts_of("send_message")
+
+
+def t_no_url():
+    tg = fresh_bot()
+    botmod.handle_update({"message": make_msg("ازيك يا صاحبي")})
+    assert texts.NO_URL in tg.texts_of("send_message")
+
+
+def t_unsupported():
+    tg = fresh_bot()
+    botmod.handle_update({"message": make_msg("https://example.com/page")})
+    assert texts.UNSUPPORTED in tg.texts_of("send_message")
+
+
+def t_not_allowed():
+    tg = fresh_bot(allowed={999})
+    botmod.handle_update({"message": make_msg("https://youtu.be/abc", user_id=7)})
+    joined = " ".join(tg.texts_of())
+    assert "999" not in joined and "7" in joined and "خاص" in joined
+
+
+def t_url_routes_to_job():
+    tg = fresh_bot()
+    captured = []
+    orig = botmod.enqueue
+    botmod.enqueue = lambda *a: captured.append(a)
+    try:
+        botmod.handle_update({"message": make_msg("شوف ده https://www.tiktok.com/@x/video/123")})
+        botmod.handle_update({"message": make_msg("/mp3 https://youtu.be/abc")})
+        botmod.handle_update({"message": make_msg("https://youtu.be/abc", reply="")})
+    finally:
+        botmod.enqueue = orig
+    assert len(captured) == 3, captured
+    assert captured[0][3] == "video"
+    assert captured[1][3] == "audio"
+    assert captured[1][2].startswith("https://youtu.be/abc")
+    assert captured[2][3] == "video"
+
+
+def t_callback_mp3():
+    fresh_bot()
+    captured = []
+    orig = botmod.enqueue
+    botmod.enqueue = lambda *a: captured.append(a)
+    try:
+        key = botmod._remember("https://www.instagram.com/reel/xyz/")
+        botmod.handle_update({"callback_query": {
+            "id": "cb1", "data": "mp3:" + key,
+            "from": {"id": 7}, "message": {"chat": {"id": 7}, "message_id": 5},
+        }})
+    finally:
+        botmod.enqueue = orig
+    assert captured and captured[0][3] == "audio", captured
+
+
+def t_run_job_success():
+    tg = fresh_bot()
+    video = tmp_video()
+    orig = dl.fetch
+    dl.fetch = lambda url, mode="video", progress=None, workdir=None, strategy="auto": [
+        dl.Media(path=video, kind="video", title="فيديو تجربة", duration=2, width=320, height=240,
+                 source_url=url)
+    ]
+    try:
+        botmod.run_job(7, 7, "https://youtu.be/abc", "video")
+    finally:
+        dl.fetch = orig
+    names = [c[0] for c in tg.calls]
+    assert "send_video" in names, names
+    assert "delete_message" in names, names
+    video_call = [c for c in tg.calls if c[0] == "send_video"][0]
+    assert video_call[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].startswith("mp3:")
+
+
+def t_run_job_user_error():
+    tg = fresh_bot()
+    orig = dl.fetch
+
+    def boom(*a, **kw):
+        raise dl.UserError("يوتيوب رافض التحميل من السيرفر.")
+
+    dl.fetch = boom
+    try:
+        botmod.run_job(7, 7, "https://youtu.be/abc", "video")
+    finally:
+        dl.fetch = orig
+    edited = " ".join(tg.texts_of("edit_message"))
+    assert "❌" in edited and "يوتيوب" in edited, tg.calls
+
+
+def t_run_job_unexpected_error():
+    tg = fresh_bot()
+    orig = dl.fetch
+
+    def boom(*a, **kw):
+        raise RuntimeError("kaboom")
+
+    dl.fetch = boom
+    try:
+        botmod.run_job(7, 7, "https://youtu.be/abc", "video")
+    finally:
+        dl.fetch = orig
+    assert texts.GENERIC_ERROR in " ".join(tg.texts_of("send_message"))
+
+
+def t_too_big_message():
+    tg = fresh_bot()
+    video = tmp_video()
+    orig = dl.fetch
+    dl.fetch = lambda url, mode="video", progress=None, workdir=None, strategy="auto": [
+        dl.Media(path=video, kind="video", title="big", source_url=url)
+    ]
+    orig_send = tg.send_video
+
+    def refuse(chat_id, path, **kw):
+        raise TelegramError("sendVideo", "Bad Request: file is too big", 400)
+
+    tg.send_video = refuse
+    try:
+        botmod.run_job(7, 7, "https://youtu.be/abc", "video")
+    finally:
+        dl.fetch = orig
+        tg.send_video = orig_send
+    assert texts.TG_TOO_BIG in " ".join(tg.texts_of("send_message"))
+
+
+def t_images_group():
+    tg = fresh_bot()
+    imgs = []
+    for i in range(3):
+        p = os.path.join(tempfile.mkdtemp(), f"{i}.jpg")
+        os.system(f"ffmpeg -y -loglevel error -f lavfi -i color=c=red:s=64x64 -frames:v 1 '{p}'")
+        imgs.append(dl.Media(path=p, kind="image", title="بوست صور", source_url="u"))
+    botmod.send_media(7, imgs)
+    assert any(c[0] == "send_media_group" for c in tg.calls), [c[0] for c in tg.calls]
+
+
+def t_single_image():
+    tg = fresh_bot()
+    p = os.path.join(tempfile.mkdtemp(), "one.jpg")
+    os.system(f"ffmpeg -y -loglevel error -f lavfi -i color=c=blue:s=64x64 -frames:v 1 '{p}'")
+    botmod.send_media(7, [dl.Media(path=p, kind="image", title="صورة")])
+    assert any(c[0] == "send_photo" for c in tg.calls)
+
+
+def t_per_user_limit():
+    tg = fresh_bot()
+    for _ in range(botmod.MAX_PER_USER):
+        assert botmod._slot(7)
+    assert not botmod._slot(7)
+    botmod._free(7)
+    assert botmod._slot(7)
+
+
+def t_choose_cap():
+    info = {
+        "duration": 60,
+        "formats": [
+            {"vcodec": "avc1", "acodec": "none", "height": 1080, "tbr": 9000, "ext": "mp4"},
+            {"vcodec": "avc1", "acodec": "none", "height": 720, "tbr": 2500, "ext": "mp4"},
+            {"vcodec": "avc1", "acodec": "none", "height": 360, "tbr": 600, "ext": "mp4"},
+            {"vcodec": "none", "acodec": "mp4a", "tbr": 128, "ext": "m4a"},
+        ],
+    }
+    assert dl.choose_height_cap(info) == 720, dl.choose_height_cap(info)
+    info["formats"][1]["tbr"] = 20000
+    assert dl.choose_height_cap(info) in (360, 480)
+
+
+def t_compressed_caption():
+    tg = fresh_bot()
+    video = tmp_video()
+    orig = dl.fetch
+    dl.fetch = lambda url, mode="video", progress=None, workdir=None, strategy="auto": [
+        dl.Media(path=video, kind="video", title="فيديو", compressed=True,
+                 original_size=60 * 1024 * 1024, source_url=url)
+    ]
+    try:
+        botmod.run_job(7, 7, "https://www.tiktok.com/@x/video/1", "video")
+    finally:
+        dl.fetch = orig
+    caps = [c[1].get("caption", "") for c in tg.calls if c[0] == "send_video"]
+    assert caps and "اتضغط" in caps[0], caps
+
+
+def t_direct_link_message():
+    tg = fresh_bot()
+    orig = dl.fetch
+    dl.fetch = lambda url, mode="video", progress=None, workdir=None, strategy="auto": [
+        dl.Media(kind="link", title="big", direct_url="https://cdn.example/v.mp4")
+    ]
+    try:
+        botmod.run_job(7, 7, "https://www.tiktok.com/@x/video/1", "video")
+    finally:
+        dl.fetch = orig
+    texts_sent = " ".join(tg.texts_of("send_message"))
+    assert "https://cdn.example/v.mp4" in texts_sent, tg.calls
+
+
+def t_compress_status():
+    tg = fresh_bot()
+    orig = dl.fetch
+
+    def fake(url, mode="video", progress=None, workdir=None, strategy="auto"):
+        progress("compress", 0, str(60 * 1024 * 1024))
+        return [dl.Media(path=tmp_video(), kind="video", title="x", source_url=url)]
+
+    dl.fetch = fake
+    try:
+        botmod.run_job(7, 7, "https://www.tiktok.com/@x/video/1", "video")
+    finally:
+        dl.fetch = orig
+    edited = " ".join(tg.texts_of("edit_message"))
+    assert "بضغطه" in edited, tg.calls
+
+
+def t_big_file_choice():
+    tg = fresh_bot()
+    dl.probe_plan = lambda url: {"est_bytes": 120 * 1024 * 1024, "duration": 600, "height": 720}
+    captured = []
+    orig_enq = botmod.enqueue
+    botmod.enqueue = lambda *a: captured.append(a)
+    try:
+        botmod.run_job(7, 7, "https://www.tiktok.com/@x/video/1", "video")
+    finally:
+        botmod.enqueue = orig_enq
+    msgs = [c for c in tg.calls if c[0] == "edit_message" or c[0] == "send_message"]
+    assert msgs, tg.calls
+    markup = msgs[-1][1].get("reply_markup") or {}
+    buttons = [b["callback_data"] for row in markup.get("inline_keyboard", []) for b in row]
+    assert any(b.startswith("big:split:") for b in buttons), buttons
+    assert any(b.startswith("big:compress:") for b in buttons), buttons
+    assert not captured, "must not download before the user chooses"
+
+
+def t_big_choice_callbacks():
+    fresh_bot()
+    captured = []
+    orig_enq = botmod.enqueue
+    botmod.enqueue = lambda *a: captured.append(a)
+    try:
+        key = botmod._remember("https://www.tiktok.com/@x/video/1")
+        for choice in ("split", "compress"):
+            botmod.handle_update({"callback_query": {
+                "id": "cb", "data": f"big:{choice}:{key}",
+                "from": {"id": 7}, "message": {"chat": {"id": 7}, "message_id": 5},
+            }})
+    finally:
+        botmod.enqueue = orig_enq
+    assert len(captured) == 2, captured
+    assert captured[0][4] == "split", captured[0]
+    assert captured[1][4] == "compress", captured[1]
+
+
+class CapturePool:
+    def __init__(self):
+        self.calls = []
+
+    def submit(self, fn, *args, **kwargs):
+        self.calls.append(args)
+
+
+def t_gate_blocks_non_member():
+    tg = fresh_bot()
+    botmod.GATE_CHANNEL = "@alnada"
+    botmod.GATE_URL = "https://t.me/alnada"
+    FakeTG.member_status = "left"
+    pool = CapturePool()
+    orig_pool, botmod.JOBS = botmod.JOBS, pool
+    try:
+        botmod.handle_update({"message": make_msg("https://www.tiktok.com/@x/video/1")})
+    finally:
+        botmod.JOBS = orig_pool
+    assert not pool.calls, "must not enqueue for a non-member"
+    gate_msgs = [c for c in tg.calls if c[0] == "send_message"]
+    assert gate_msgs and "قناة" in gate_msgs[-1][1]["text"], tg.calls
+    markup = gate_msgs[-1][1].get("reply_markup") or {}
+    assert markup["inline_keyboard"][0][0]["callback_data"] == "gate:check"
+
+
+def t_gate_allows_member():
+    fresh_bot()
+    botmod.GATE_CHANNEL = "@alnada"
+    FakeTG.member_status = "member"
+    pool = CapturePool()
+    orig_pool, botmod.JOBS = botmod.JOBS, pool
+    try:
+        botmod.handle_update({"message": make_msg("https://www.tiktok.com/@x/video/1")})
+    finally:
+        botmod.JOBS = orig_pool
+    assert pool.calls, "member should be able to enqueue"
+
+
+def t_gate_cache():
+    fresh_bot()
+    botmod.GATE_CHANNEL = "@alnada"
+    FakeTG.member_status = "member"
+    botmod.check_membership(7)
+    botmod.check_membership(7)
+    botmod.check_membership(7)
+    assert FakeTG.member_calls == 1, FakeTG.member_calls
+    botmod.check_membership(7, fresh=True)
+    assert FakeTG.member_calls == 2, FakeTG.member_calls
+
+
+def t_gate_bot_not_admin():
+    tg = fresh_bot()
+    botmod.GATE_CHANNEL = "@alnada"
+    FakeTG.member_error = "Bad Request: not enough rights to get chat member"
+    pool = CapturePool()
+    orig_pool, botmod.JOBS = botmod.JOBS, pool
+    try:
+        botmod.handle_update({"message": make_msg("https://www.tiktok.com/@x/video/1")})
+        botmod.handle_update({"message": make_msg("https://www.tiktok.com/@x/video/1")})
+    finally:
+        botmod.JOBS = orig_pool
+    assert len(pool.calls) == 2, "broken gate must fail open"
+    warns = [t for t in tg.texts_of("send_message") if "مش قادر أتأكد" in t]
+    assert len(warns) == 1, warns
+
+
+def t_gate_verify_button_runs_pending():
+    tg = fresh_bot()
+    botmod.GATE_CHANNEL = "@alnada"
+    FakeTG.member_status = "left"
+    pool = CapturePool()
+    orig_pool, botmod.JOBS = botmod.JOBS, pool
+    try:
+        botmod.handle_update({"message": make_msg("https://www.tiktok.com/@x/video/1")})
+        assert not pool.calls
+        FakeTG.member_status = "member"
+        botmod.handle_update({"callback_query": {
+            "id": "cb", "data": "gate:check",
+            "from": {"id": 7}, "message": {"chat": {"id": 7}, "message_id": 3},
+        }})
+    finally:
+        botmod.JOBS = orig_pool
+    assert pool.calls and pool.calls[0][2] == "https://www.tiktok.com/@x/video/1", pool.calls
+
+
+def t_daily_quota():
+    tg = fresh_bot()
+    botmod.DAILY_LIMIT = 2
+    botmod.USAGE.clear()
+    pool = CapturePool()
+    orig_pool, botmod.JOBS = botmod.JOBS, pool
+    try:
+        botmod.quota_charge(7)
+        botmod.quota_charge(7)
+        botmod.enqueue(7, 7, "https://www.tiktok.com/@x/video/1", "video")
+    finally:
+        botmod.JOBS = orig_pool
+        botmod.DAILY_LIMIT = 20
+    assert not pool.calls, "over-quota user must not get a job"
+    assert any("تحميل في اليوم" in t for t in tg.texts_of("send_message")), tg.calls
+
+
+def t_quota_resets_next_day():
+    fresh_bot()
+    botmod.USAGE[7] = ("2000-01-01", 99)
+    assert botmod.quota_used(7) == 0
+    botmod.quota_charge(7)
+    assert botmod.quota_used(7) == 1
+
+
+def t_direct_link_pick():
+    entry = {"url": "fallback", "formats": [
+        {"url": "low", "height": 360, "tbr": 500},
+        {"url": "high", "height": 1080, "tbr": 3000},
+    ]}
+    assert dl.direct_link(entry) == "high"
+    assert dl.direct_link({"url": "only"}) == "only"
+
+
+def t_error_translation():
+    assert "يوتيوب" in dl.translate_error("ERROR: [youtube] x: Sign in to confirm you’re not a bot.")
+    assert "خاص" in dl.translate_error("ERROR: Private video")
+    assert "مش مدعوم" in dl.translate_error("ERROR: Unsupported URL: https://x.test")
+    assert dl.translate_error("something weird happened").startswith("مش قادر")
+
+
+def t_extract_url():
+    assert botmod.extract_url("خد https://youtu.be/abc?t=1.") == "https://youtu.be/abc?t=1"
+    assert botmod.extract_url("مفيش لينك") is None
+
+
+def t_webhook_secret():
+    fresh_bot()
+    botmod.SECRET = "s3cret"
+    from fastapi.testclient import TestClient
+    client = TestClient(botmod.app)
+    r = client.post("/telegram", json={"message": make_msg("/start")},
+                    headers={"x-telegram-bot-api-secret-token": "wrong"})
+    assert r.status_code == 200
+    time.sleep(0.2)
+    assert not botmod.TG.calls, botmod.TG.calls
+    r = client.post("/telegram", json={"message": make_msg("/start")},
+                    headers={"x-telegram-bot-api-secret-token": "s3cret"})
+    assert r.status_code == 200
+    time.sleep(0.3)
+    assert botmod.TG.calls
+    botmod.SECRET = ""
+
+
+def t_health():
+    from fastapi.testclient import TestClient
+    client = TestClient(botmod.app)
+    body = client.get("/").json()
+    assert body["ok"] and body["service"] == "mediabot"
+
+
+def t_webhook_keeps_pending():
+    """A cold start must not drop the update that just woke the service."""
+    import asyncio
+    fake = FakeTG()
+    old_tg, old_url, old_tok = botmod.TG, botmod.WEBHOOK_URL, botmod.TOKEN
+    botmod.TG = fake
+    botmod.TOKEN = "123:test"
+    botmod.WEBHOOK_URL = "https://example.test"
+    try:
+        asyncio.run(botmod.on_startup())
+    finally:
+        botmod.TG, botmod.WEBHOOK_URL, botmod.TOKEN = old_tg, old_url, old_tok
+    calls = [kw for name, kw in fake.calls if name == "set_webhook"]
+    assert calls, "set_webhook was not called on startup"
+    assert calls[0].get("drop_pending") is False, calls[0]
+
+
+def t_keepalive_default_on_public_url():
+    old = botmod.PUBLIC_URL
+    try:
+        botmod.PUBLIC_URL = "https://example.test"
+        os.environ.pop("KEEPALIVE", None)
+        assert botmod.keepalive_enabled() is True
+        os.environ["KEEPALIVE"] = "0"
+        assert botmod.keepalive_enabled() is False
+    finally:
+        os.environ.pop("KEEPALIVE", None)
+        botmod.PUBLIC_URL = old
+
+
+TESTS = [
+    ("start command", t_start),
+    ("no url", t_no_url),
+    ("unsupported link", t_unsupported),
+    ("allowlist rejects stranger", t_not_allowed),
+    ("links route to jobs (video/mp3/reply)", t_url_routes_to_job),
+    ("mp3 button callback", t_callback_mp3),
+    ("job success sends video + mp3 button", t_run_job_success),
+    ("user error shown in arabic", t_run_job_user_error),
+    ("unexpected error handled", t_run_job_unexpected_error),
+    ("telegram 'too big' handled", t_too_big_message),
+    ("image carousel -> media group", t_images_group),
+    ("single image -> sendPhoto", t_single_image),
+    ("per-user concurrency limit", t_per_user_limit),
+    ("height cap estimation", t_choose_cap),
+    ("compressed caption", t_compressed_caption),
+    ("direct link fallback message", t_direct_link_message),
+    ("compress status message", t_compress_status),
+    ("big file asks split vs compress", t_big_file_choice),
+    ("big choice buttons route to strategy", t_big_choice_callbacks),
+    ("gate blocks non-member", t_gate_blocks_non_member),
+    ("gate allows member", t_gate_allows_member),
+    ("gate caches membership", t_gate_cache),
+    ("gate fails open when bot is not admin", t_gate_bot_not_admin),
+    ("gate verify button runs pending link", t_gate_verify_button_runs_pending),
+    ("daily quota blocks after limit", t_daily_quota),
+    ("quota resets on a new day", t_quota_resets_next_day),
+    ("direct link pick", t_direct_link_pick),
+    ("error translation", t_error_translation),
+    ("url extraction", t_extract_url),
+    ("webhook secret enforced", t_webhook_secret),
+    ("health endpoint", t_health),
+    ("startup keeps pending updates", t_webhook_keeps_pending),
+    ("keepalive defaults on", t_keepalive_default_on_public_url),
+]
+
+if __name__ == "__main__":
+    for name, fn in TESTS:
+        check(name, fn)
+    print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
+    sys.exit(1 if FAIL else 0)
