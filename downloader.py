@@ -4,6 +4,7 @@ Everything user-facing raises UserError with an Arabic message.
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 import shutil
@@ -11,7 +12,9 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from typing import Callable, Optional
+from urllib.parse import quote, urlsplit
 
+import requests
 import yt_dlp
 
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "48"))
@@ -24,6 +27,8 @@ MAX_DURATION_MIN = int(os.getenv("MAX_DURATION_MIN", "120"))
 COOKIES_FILE = os.getenv("YTDLP_COOKIES_FILE") or ""
 FFMPEG = os.getenv("FFMPEG_PATH") or shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE = os.getenv("FFPROBE_PATH") or shutil.which("ffprobe") or "ffprobe"
+
+log = logging.getLogger("mediabot.dl")
 
 VIDEO_CAPS = (1080, 720, 480, 360)
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif"}
@@ -356,6 +361,92 @@ def shrink_audio(src: str, out_path: str, kbps: int = 96) -> str:
     raise UserError("الصوت كبير ومقدرتش أصغّره.")
 
 
+
+# ------------------------------------------------------- tiktok public fallback
+
+TIKTOK_HOSTS = ("tiktok.com", "vt.tiktok.com", "vm.tiktok.com")
+TIKWM_API = os.getenv("TIKWM_API", "https://www.tikwm.com/api/?url=")
+UA_MOBILE = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+
+
+def is_tiktok(url: str) -> bool:
+    host = (urlsplit(url).netloc or "").lower()
+    return any(host == h or host.endswith("." + h) for h in TIKTOK_HOSTS)
+
+
+def _tiktok_public_info(url: str) -> dict:
+    """Ask a public extractor for the media URLs (no account, no cookies)."""
+    try:
+        resp = requests.get(TIKWM_API + quote(url, safe=""), timeout=25,
+                            headers={"User-Agent": UA_MOBILE})
+        payload = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        raise UserError("تيك توك مش راضي يديني الفيديو ده دلوقتي. جرّب تاني بعد شوية.",
+                        str(exc)) from exc
+    if payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
+        raise UserError("تيك توك مش راضي يديني الفيديو ده دلوقتي. جرّب تاني بعد شوية.",
+                        str(payload)[:300])
+    return payload["data"]
+
+
+def _download_to(url: str, dest: str) -> str:
+    try:
+        with requests.get(url, stream=True, timeout=180,
+                          headers={"User-Agent": UA_MOBILE}) as resp:
+            resp.raise_for_status()
+            with open(dest, "wb") as fh:
+                for chunk in resp.iter_content(1 << 16):
+                    if chunk:
+                        fh.write(chunk)
+    except Exception as exc:  # noqa: BLE001
+        raise UserError("نزّلت بيانات الفيديو بس الملف مقدرش يكمل. جرّب تاني.",
+                        str(exc)) from exc
+    if not os.path.exists(dest) or os.path.getsize(dest) == 0:
+        raise UserError("نزّلت الفيديو بس الملف طلع فاضي. جرّب تاني.")
+    return dest
+
+
+def _tiktok_fallback(url: str, workdir: str, mode: str, progress: ProgressCb,
+                     strategy: str = "auto") -> list[Media]:
+    data = _tiktok_public_info(url)
+    title = (data.get("title") or "فيديو تيك توك").strip()[:120]
+    images = data.get("images") or []
+    if images and mode != "audio":
+        out: list[Media] = []
+        for idx, img_url in enumerate(images[:MAX_ITEMS], start=1):
+            dest = os.path.join(workdir, f"img{idx}.jpg")
+            _download_to(img_url, dest)
+            out.append(Media(path=dest, kind="image", title=title))
+        if out:
+            return out
+
+    media_url = data.get("hdplay") or data.get("play") or data.get("wmplay")
+    if not media_url:
+        raise UserError("تيك توك مش راضي يديني الفيديو ده دلوقتي. جرّب تاني بعد شوية.")
+    if progress:
+        progress("video", 0, "")
+    video_path = _download_to(media_url, os.path.join(workdir, "tiktok.mp4"))
+
+    if mode == "audio":
+        music = data.get("music")
+        music_url = music.get("play") if isinstance(music, dict) else None
+        if music_url:
+            try:
+                audio_path = _download_to(music_url, os.path.join(workdir, "tiktok.mp3"))
+                return [Media(path=audio_path, kind="audio", title=title)]
+            except UserError:
+                pass
+        audio_path = shrink_audio(video_path, os.path.join(workdir, "tiktok.mp3"))
+        return [Media(path=audio_path, kind="audio", title=title,
+                      duration=int(_duration_of(video_path) or 0))]
+
+    duration = data.get("duration") or 0
+    return _finish_video(video_path, workdir, title, progress, strategy,
+                         {"duration": duration, "webpage_url": url})
+
 # ---------------------------------------------------------------- main entry
 
 def fetch(
@@ -371,7 +462,16 @@ def fetch(
     audio -> mp3 only
     """
     workdir = workdir or tempfile.mkdtemp(prefix="mediabot-")
-    info = _extract(url, workdir)
+    try:
+        info = _extract(url, workdir)
+    except UserError:
+        if is_tiktok(url):
+            log.info("yt-dlp failed for %s, trying public tiktok extractor", url)
+            out = _tiktok_fallback(url, workdir, mode, progress, strategy)
+            for media in out:
+                media.source_url = url
+            return out
+        raise
     entries = _entries(info)
     if not entries:
         raise UserError("مفيش حاجة في اللينك ده أقدر أحمّلها.")
@@ -402,7 +502,21 @@ def probe_plan(url: str) -> dict:
     """
     workdir = tempfile.mkdtemp(prefix="mediabot-probe-")
     try:
-        info = _extract(url, workdir)
+        try:
+            info = _extract(url, workdir)
+        except UserError:
+            if not is_tiktok(url):
+                raise
+            data = _tiktok_public_info(url)
+            if data.get("images"):
+                return {"image": True, "title": data.get("title") or ""}
+            size = int(data.get("hd_size") or data.get("size") or 0)
+            return {
+                "title": data.get("title") or "",
+                "duration": float(data.get("duration") or 0),
+                "est_bytes": size,
+                "height": 0,
+            }
         entries = _entries(info)
         if not entries:
             return {}
@@ -512,6 +626,13 @@ def _download_video(entry: dict, workdir: str, title: str, progress: ProgressCb,
     if not path:
         raise UserError("نزّلت الفيديو بس مقدرتش ألاقي الملف.")
 
+    return _finish_video(path, workdir, title, progress, strategy, entry)
+
+
+def _finish_video(path: str, workdir: str, title: str, progress: ProgressCb,
+                  strategy: str = "auto", entry: Optional[dict] = None) -> list[Media]:
+    """Shared size handling: original quality first, split, then compress."""
+    entry = entry or {}
     original_size = os.path.getsize(path)
 
     # 1) big file -> cut into original-quality parts (stream copy, no re-encode)
