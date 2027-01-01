@@ -164,9 +164,9 @@ class Telegram:
                 timeout=UPLOAD_TIMEOUT,
             )
         finally:
-            for _, fh in files.values():
+            for file_info in files.values():
                 try:
-                    fh[1].close()
+                    file_info[1].close()
                 except Exception:  # noqa: BLE001
                     pass
 
