@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bot as botmod  # noqa: E402
 import downloader as dl  # noqa: E402
 import texts  # noqa: E402
-from telegram_api import TelegramError  # noqa: E402
+from telegram_api import Telegram, TelegramError  # noqa: E402
 
 PASS, FAIL = [], []
 
@@ -261,6 +261,40 @@ def t_too_big_message():
         dl.fetch = orig
         tg.send_video = orig_send
     assert texts.TG_TOO_BIG in " ".join(tg.texts_of("send_message"))
+
+
+def t_send_media_group_closes_files():
+    path = os.path.join(tempfile.mkdtemp(), "album.jpg")
+    with open(path, "wb") as fh:
+        fh.write(b"photo")
+
+    sent = Telegram("unused-token")
+    sent_calls = []
+
+    def successful_call(method, files=None, **params):
+        sent_calls.append((method, files, params))
+        return {"sent": True}
+
+    sent.call = successful_call
+    assert sent.send_media_group(7, [path], caption="caption") == {"sent": True}
+    assert sent_calls[0][0] == "sendMediaGroup"
+    assert all(upload[1].closed for upload in sent_calls[0][1].values())
+
+    failed = Telegram("unused-token")
+    failed_calls = []
+
+    def failing_call(method, files=None, **params):
+        failed_calls.append((method, files, params))
+        raise TelegramError(method, "test failure", 500)
+
+    failed.call = failing_call
+    try:
+        failed.send_media_group(7, [path])
+    except TelegramError as exc:
+        assert exc.description == "test failure", exc
+    else:
+        raise AssertionError("sendMediaGroup failure should propagate")
+    assert all(upload[1].closed for upload in failed_calls[0][1].values())
 
 
 def t_images_group():
@@ -549,6 +583,35 @@ def t_tiktok_jina_video_proxy():
     assert data["music"] == "https://cdn.example/music.mp3"
 
 
+def t_tiktok_jina_retries_429_with_backoff():
+    old_get, old_sleep = dl.requests.get, dl.time.sleep
+    calls, waits = [], []
+
+    class Response:
+        status_code = 429
+        text = ""
+
+    def fake_get(request_url, **kwargs):
+        calls.append(request_url)
+        return Response()
+
+    try:
+        dl.requests.get = fake_get
+        dl.time.sleep = waits.append
+        try:
+            dl._tiktok_jina_info("https://vt.tiktok.com/retry-test")
+        except dl.UserError as exc:
+            assert "جرّب بعد دقيقة" in exc.ar, exc.ar
+            assert "429" in exc.detail, exc.detail
+        else:
+            raise AssertionError("three 429 responses should fail temporarily")
+    finally:
+        dl.requests.get, dl.time.sleep = old_get, old_sleep
+
+    assert len(calls) == 3, calls
+    assert waits == [3, 6], waits
+
+
 def t_tiktok_jina_images_and_music():
     old_get, old_api, old_hosts = dl.requests.get, dl.TIKWM_API, dl.TIKWM_HOSTS
     old_public, old_download, old_sniff = dl._tiktok_public_info, dl._download_to, dl._sniff_image
@@ -728,6 +791,7 @@ TESTS = [
     ("user error shown in arabic", t_run_job_user_error),
     ("unexpected error handled", t_run_job_unexpected_error),
     ("telegram 'too big' handled", t_too_big_message),
+    ("telegram album closes uploads on success and failure", t_send_media_group_closes_files),
     ("image carousel -> media group", t_images_group),
     ("single image -> sendPhoto", t_single_image),
     ("per-user concurrency limit", t_per_user_limit),
@@ -745,6 +809,7 @@ TESTS = [
     ("daily quota blocks after limit", t_daily_quota),
     ("quota resets on a new day", t_quota_resets_next_day),
     ("TikTok Jina proxy parses public video + audio URLs", t_tiktok_jina_video_proxy),
+    ("TikTok Jina retries 429 with increasing waits", t_tiktok_jina_retries_429_with_backoff),
     ("TikTok Jina proxy preserves images + music", t_tiktok_jina_images_and_music),
     ("TikTok Jina rejects non-JSON without another fetch", t_tiktok_jina_rejects_non_json_without_second_fetch),
     ("direct link pick", t_direct_link_pick),
