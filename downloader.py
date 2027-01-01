@@ -462,39 +462,108 @@ def _tiktok_page_info(url: str) -> dict:
     }
 
 
+def _tiktok_jina_info(url: str) -> dict:
+    """Fetch TikWM through Jina Reader with its documented request controls."""
+    target = f"https://www.tikwm.com/api/?url={quote(url, safe='')}"
+    proxy_url = "https://r.jina.ai/" + target
+    headers = {
+        "Accept": "text/plain",
+        "DNT": "1",
+        "X-No-Cache": "true",
+    }
+    try:
+        resp = requests.get(proxy_url, timeout=30, headers=headers)
+    except Exception as exc:  # noqa: BLE001
+        # Do not log the proxy URL: it contains the user-supplied TikTok link.
+        raise _JinaTransportError(type(exc).__name__) from exc
+
+    if resp.status_code != 200:
+        log.warning("Jina Reader returned HTTP %s", resp.status_code)
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
+                        f"Jina Reader returned HTTP {resp.status_code}")
+
+    body = resp.text or ""
+    start = body.find("{")
+    if start < 0:
+        log.warning("Jina Reader did not return a TikWM JSON object")
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
+                        "Jina Reader response did not contain JSON")
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(body[start:])
+    except ValueError as exc:
+        log.warning("Jina Reader returned invalid JSON")
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
+                        "Jina Reader returned invalid JSON") from exc
+
+    if (not isinstance(payload, dict) or payload.get("code") != 0
+            or not isinstance(payload.get("data"), dict)):
+        log.warning("Jina Reader did not return a successful TikWM result")
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
+                        "TikWM returned no public media")
+
+    data = payload["data"]
+    image_list = data.get("images")
+    has_images = isinstance(image_list, list) and any(
+        isinstance(item, str) and item.startswith(("http://", "https://"))
+        for item in image_list
+    )
+    has_video = any(data.get(key) for key in ("hdplay", "play", "wmplay"))
+    if not (has_images or has_video or _music_url(data)):
+        log.warning("Jina Reader TikWM result had no public media URLs")
+        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
+                        "TikWM returned no public media")
+    return data
+
+
+class _JinaTransportError(Exception):
+    """Jina could not be reached; no response body was available to inspect."""
+
+
 def _tiktok_public_info(url: str) -> dict:
-    """Ask a public extractor for the media URLs (no account, no cookies)."""
+    """Ask public extractors for media URLs, without an account or cookies."""
     hosts = [TIKWM_API.rstrip("/")] if TIKWM_API else list(TIKWM_HOSTS)
     if not hosts:
         hosts = ["https://www.tikwm.com/api/?url="]
-    detail = ""
+    blocked_hosts: set[str] = set()
     for attempt in range(4):
         host = hosts[attempt % len(hosts)]
+        if host in blocked_hosts:
+            continue
         endpoint = host if host.endswith("?url=") else host + "/api/?url="
         headers = {
             "User-Agent": UA_MOBILE if attempt % 2 == 0 else UA_DESKTOP,
             "Accept": "application/json, text/plain, */*",
             "Referer": "https://www.tikwm.com/",
         }
+        resp = None
         try:
             resp = requests.get(endpoint + quote(url, safe=""), timeout=25, headers=headers)
+            if resp.status_code == 403:
+                blocked_hosts.add(host)
+                log.warning("tiktok public extractor attempt %s returned HTTP 403", attempt + 1)
+                if len(blocked_hosts) >= len(set(hosts)):
+                    break
+                continue
             payload = resp.json()
         except Exception as exc:  # noqa: BLE001
-            detail = f"{type(exc).__name__}: {exc} (status {getattr(locals().get('resp'), 'status_code', '?')})"
-            log.warning("tiktok public extractor attempt %s failed: %s", attempt + 1, detail)
+            status = getattr(resp, "status_code", "?")
+            log.warning("tiktok public extractor attempt %s failed: %s (status %s)",
+                        attempt + 1, type(exc).__name__, status)
             time.sleep(1.5 * (attempt + 1))
             continue
         if payload.get("code") == 0 and isinstance(payload.get("data"), dict):
             return payload["data"]
-        detail = str(payload)[:200]
-        log.warning("tiktok public extractor attempt %s returned %s", attempt + 1, detail)
+        log.warning("tiktok public extractor attempt %s returned HTTP %s, code=%s",
+                    attempt + 1, getattr(resp, "status_code", "?"), payload.get("code"))
         time.sleep(1.5)
+
     try:
-        log.info("public extractor unusable, reading the tiktok page directly")
-        return _tiktok_page_info(url)
-    except UserError as exc:
+        log.info("TikWM unavailable; trying Jina Reader for public media")
+        return _tiktok_jina_info(url)
+    except _JinaTransportError as exc:
+        log.warning("Jina Reader transport failed: %s", str(exc))
         raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
-                        detail + " | " + exc.detail) from exc
+                        "Jina Reader transport failed") from exc
 
 
 def _download_to(url: str, dest: str) -> str:
