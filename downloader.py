@@ -471,16 +471,25 @@ def _tiktok_jina_info(url: str) -> dict:
         "DNT": "1",
         "X-No-Cache": "true",
     }
-    try:
-        resp = requests.get(proxy_url, timeout=30, headers=headers)
-    except Exception as exc:  # noqa: BLE001
-        # Do not log the proxy URL: it contains the user-supplied TikTok link.
-        raise _JinaTransportError(type(exc).__name__) from exc
+    for attempt in range(3):
+        try:
+            resp = requests.get(proxy_url, timeout=30, headers=headers)
+        except Exception as exc:  # noqa: BLE001
+            # Do not log the proxy URL: it contains the user-supplied TikTok link.
+            raise _JinaTransportError(type(exc).__name__) from exc
 
-    if resp.status_code != 200:
-        log.warning("Jina Reader returned HTTP %s", resp.status_code)
-        raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
-                        f"Jina Reader returned HTTP {resp.status_code}")
+        if resp.status_code == 429:
+            log.warning("Jina Reader returned HTTP 429 (attempt %s/3)", attempt + 1)
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise UserError("تيك توك مش راضي يديني المحتوى دلوقتي — جرّب بعد دقيقة",
+                            "Jina Reader returned HTTP 429 after 3 attempts")
+        if resp.status_code != 200:
+            log.warning("Jina Reader returned HTTP %s", resp.status_code)
+            raise UserError("تيك توك رافض السيرفر دلوقتي — جرّب بعد شوية.",
+                            f"Jina Reader returned HTTP {resp.status_code}")
+        break
 
     body = resp.text or ""
     start = body.find("{")
