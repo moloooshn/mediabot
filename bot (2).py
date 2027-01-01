@@ -4,6 +4,7 @@ Run: uvicorn bot:app --host 0.0.0.0 --port $PORT
 """
 from __future__ import annotations
 
+import datetime
 import hmac
 import logging
 import os
@@ -18,6 +19,8 @@ from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+
+import requests
 
 import downloader as dl
 import texts
@@ -49,6 +52,11 @@ GATE_URL = os.getenv("CHANNEL_URL", "").strip()
 if not GATE_URL and GATE_CHANNEL.startswith("@"):
     GATE_URL = "https://t.me/" + GATE_CHANNEL.lstrip("@")
 
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "20"))
+QUOTA_OFFSET_HOURS = int(os.getenv("QUOTA_OFFSET_HOURS", "2"))
+USAGE: dict[int, tuple[str, int]] = {}
+USAGE_LOCK = threading.Lock()
+
 MEMBERSHIP: dict[int, tuple[Optional[bool], float]] = {}
 MEMBERSHIP_TTL = int(os.getenv("MEMBERSHIP_TTL_SECONDS", "600"))
 GATE_PENDING: dict[int, tuple[str, str]] = {}
@@ -68,6 +76,80 @@ SUPPORTED_HOSTS = (
 TG = Telegram(TOKEN)
 UPDATES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="upd")
 JOBS = ThreadPoolExecutor(max_workers=MAX_JOBS, thread_name_prefix="job")
+
+STARTED_AT = time.time()
+UPDATES_TOTAL = 0
+LAST_UPDATE_AT: Optional[float] = None
+LAST_ERROR: Optional[str] = None
+STATS_LOCK = threading.Lock()
+SEEN_UPDATES: set[int] = set()
+SEEN_LOCK = threading.Lock()
+SEEN_MAX = 5000
+
+
+def _note_error(message: str) -> None:
+    """Keep the newest failure visible on /healthz so a monitor can see it."""
+    global LAST_ERROR
+    LAST_ERROR = time.strftime("%Y-%m-%d %H:%M:%S") + " " + message[:300]
+
+
+def keepalive_enabled() -> bool:
+    """Self-ping so a free host never idles the service out from under the bot."""
+    flag = os.getenv("KEEPALIVE", "").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return False
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    return bool(PUBLIC_URL)
+
+
+def start_tiktok_selfcheck() -> None:
+    """One probe at boot so the log shows whether this host can reach the extractor."""
+    target = os.getenv("TIKTOK_SELFCHECK_URL", "").strip()
+    if not target:
+        return
+
+    def probe() -> None:
+        try:
+            data = dl._tiktok_public_info(target)
+            log.info("tiktok selfcheck[api] ok: %s image(s), music=%s, title=%r",
+                     len(data.get("images") or []), bool(dl._music_url(data)),
+                     (data.get("title") or "")[:40])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("tiktok selfcheck[api] failed: %s", getattr(exc, "detail", str(exc))[:300])
+        try:
+            data = dl._tiktok_page_info(target)
+            log.info("tiktok selfcheck[page] ok: %s image(s), music=%s, title=%r",
+                     len(data.get("images") or []), bool(dl._music_url(data)),
+                     (data.get("title") or "")[:40])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("tiktok selfcheck[page] failed: %s", getattr(exc, "detail", str(exc))[:400])
+
+    threading.Thread(target=probe, name="tiktok-selfcheck", daemon=True).start()
+
+
+def start_keepalive() -> None:
+    if not keepalive_enabled():
+        log.info("keepalive: off")
+        return
+    if not PUBLIC_URL:
+        log.warning("keepalive: no public URL, skipped")
+        return
+    interval = max(120, int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "600")))
+    url = PUBLIC_URL.rstrip("/") + "/healthz"
+
+    def loop() -> None:
+        while True:
+            time.sleep(interval)
+            try:
+                resp = requests.get(url, timeout=30)
+                log.info("keepalive ping -> %s", resp.status_code)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("keepalive ping failed: %s", exc)
+
+    threading.Thread(target=loop, name="keepalive", daemon=True).start()
+    log.info("keepalive: every %ss -> %s", interval, url)
+
 
 USER_ACTIVE: dict[int, int] = {}
 USER_LOCK = threading.Lock()
@@ -154,6 +236,33 @@ def send_gate(chat_id: int) -> None:
         TG.send_message(chat_id, body, reply_markup=markup)
     except TelegramError as exc:
         log.warning("could not deliver gate message to %s: %s", chat_id, exc)
+
+
+def _today() -> str:
+    now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=QUOTA_OFFSET_HOURS)
+    return now.strftime("%Y-%m-%d")
+
+
+def quota_used(user_id: int) -> int:
+    with USAGE_LOCK:
+        day, count = USAGE.get(user_id, (_today(), 0))
+        if day != _today():
+            return 0
+        return count
+
+
+def quota_charge(user_id: int) -> None:
+    with USAGE_LOCK:
+        day, count = USAGE.get(user_id, (_today(), 0))
+        if day != _today():
+            count = 0
+        USAGE[user_id] = (_today(), count + 1)
+
+
+def quota_left(user_id: int) -> int:
+    if DAILY_LIMIT <= 0:
+        return 10 ** 9
+    return max(0, DAILY_LIMIT - quota_used(user_id))
 
 
 def _slot(user_id: int) -> bool:
@@ -316,17 +425,21 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
                 pass
 
         send_media(chat_id, medias, with_mp3_button=(mode != "audio"))
+        quota_charge(user_id)
         if status_id:
             TG.delete_message(chat_id, status_id)
+        global LAST_ERROR
+        LAST_ERROR = None
         log.info(
-            "delivered %s file(s) for %s (strategy=%s, parts=%s, compressed=%s, %ss)",
-            len(medias), url, strategy,
+            "delivered %s file(s) to chat %s for %s (strategy=%s, parts=%s, compressed=%s, %ss)",
+            len(medias), chat_id, url, strategy,
             medias[0].parts if medias else 0,
             any(m.compressed for m in medias),
             int(time.time() - started_at),
         )
 
     except dl.UserError as exc:
+        _note_error(f"user error: {exc.ar}")
         log.info("user error for %s: %s | %s", url, exc.ar, exc.detail[:200])
         msg = "❌ " + exc.ar
         if status_id:
@@ -337,6 +450,7 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         else:
             TG.send_message(chat_id, msg)
     except TelegramError as exc:
+        _note_error(f"telegram error: {exc}")
         log.warning("telegram error for %s: %s", url, exc)
         if status_id:
             TG.delete_message(chat_id, status_id)
@@ -367,6 +481,10 @@ def enqueue(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         if state is None and user_id not in GATE_WARNED:
             GATE_WARNED.add(user_id)
             TG.send_message(chat_id, texts.GATE_UNAVAILABLE)
+    if DAILY_LIMIT > 0 and quota_left(user_id) <= 0:
+        log.info("daily quota reached for user %s (%s/%s)", user_id, quota_used(user_id), DAILY_LIMIT)
+        TG.send_message(chat_id, texts.DAILY_LIMIT.format(limit=DAILY_LIMIT))
+        return
     if not _slot(user_id):
         TG.send_message(chat_id, texts.QUEUED.format(n=MAX_PER_USER))
         return
@@ -381,7 +499,8 @@ def handle_update(update: dict) -> None:
             _handle_callback(update["callback_query"])
         elif "message" in update:
             _handle_message(update["message"])
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _note_error(f"route failed: {exc}")
         log.exception("failed to route update")
 
 
@@ -488,6 +607,21 @@ async def telegram_webhook(request: Request):
         update = await request.json()
     except Exception:  # noqa: BLE001
         return JSONResponse({"ok": True})
+    uid = update.get("update_id")
+    if isinstance(uid, int):
+        with SEEN_LOCK:
+            if uid in SEEN_UPDATES:
+                log.info("duplicate update %s ignored", uid)
+                return JSONResponse({"ok": True})
+            SEEN_UPDATES.add(uid)
+            if len(SEEN_UPDATES) > SEEN_MAX:
+                SEEN_UPDATES.clear()
+                SEEN_UPDATES.add(uid)
+    global UPDATES_TOTAL, LAST_UPDATE_AT
+    with STATS_LOCK:
+        UPDATES_TOTAL += 1
+        LAST_UPDATE_AT = time.time()
+    log.info("update %s accepted (%s)", uid, "callback" if "callback_query" in update else "message")
     UPDATES.submit(handle_update, update)
     return JSONResponse({"ok": True})
 
@@ -500,7 +634,13 @@ async def health():
         "service": "mediabot",
         "allowed_users": len(ALLOWED),
         "gate": GATE_CHANNEL or "off",
+        "daily_limit": DAILY_LIMIT,
         "workers": MAX_JOBS,
+        "keepalive": keepalive_enabled(),
+        "uptime_s": int(time.time() - STARTED_AT),
+        "updates": UPDATES_TOTAL,
+        "last_update_age_s": (int(time.time() - LAST_UPDATE_AT) if LAST_UPDATE_AT else None),
+        "last_error": LAST_ERROR,
     })
 
 
@@ -519,11 +659,25 @@ async def on_startup() -> None:
     try:
         me = TG.get_me()
         log.info("bot identity: @%s", me.get("username"))
-        TG.set_webhook(target, SECRET)
+        try:
+            before = TG.get_webhook_info()
+            log.info("webhook before set: url=%s pending=%s last_error=%s",
+                     before.get("url") or "-",
+                     before.get("pending_update_count"),
+                     before.get("last_error_message") or "none")
+        except TelegramError as exc:
+            log.warning("getWebhookInfo (before) failed: %s", exc)
+        # drop_pending=False: a cold start must not throw away the message
+        # that just woke the service.
+        TG.set_webhook(target, SECRET, drop_pending=False)
         info = TG.get_webhook_info()
-        log.info("webhook registered: %s (pending: %s)", info.get("url"), info.get("pending_update_count"))
+        log.info("webhook registered: %s (pending: %s, last_error: %s, max_connections: %s)",
+                 info.get("url"), info.get("pending_update_count"),
+                 info.get("last_error_message") or "none", info.get("max_connections"))
     except TelegramError as exc:
         log.error("setWebhook failed: %s", exc)
+    start_keepalive()
+    start_tiktok_selfcheck()
 
 
 if __name__ == "__main__":
