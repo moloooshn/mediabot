@@ -78,9 +78,19 @@ UPDATES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="upd")
 JOBS = ThreadPoolExecutor(max_workers=MAX_JOBS, thread_name_prefix="job")
 
 STARTED_AT = time.time()
+UPDATES_TOTAL = 0
+LAST_UPDATE_AT: Optional[float] = None
+LAST_ERROR: Optional[str] = None
+STATS_LOCK = threading.Lock()
 SEEN_UPDATES: set[int] = set()
 SEEN_LOCK = threading.Lock()
 SEEN_MAX = 5000
+
+
+def _note_error(message: str) -> None:
+    """Keep the newest failure visible on /healthz so a monitor can see it."""
+    global LAST_ERROR
+    LAST_ERROR = time.strftime("%Y-%m-%d %H:%M:%S") + " " + message[:300]
 
 
 def keepalive_enabled() -> bool:
@@ -393,6 +403,8 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         quota_charge(user_id)
         if status_id:
             TG.delete_message(chat_id, status_id)
+        global LAST_ERROR
+        LAST_ERROR = None
         log.info(
             "delivered %s file(s) to chat %s for %s (strategy=%s, parts=%s, compressed=%s, %ss)",
             len(medias), chat_id, url, strategy,
@@ -402,6 +414,7 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         )
 
     except dl.UserError as exc:
+        _note_error(f"user error: {exc.ar}")
         log.info("user error for %s: %s | %s", url, exc.ar, exc.detail[:200])
         msg = "❌ " + exc.ar
         if status_id:
@@ -412,6 +425,7 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         else:
             TG.send_message(chat_id, msg)
     except TelegramError as exc:
+        _note_error(f"telegram error: {exc}")
         log.warning("telegram error for %s: %s", url, exc)
         if status_id:
             TG.delete_message(chat_id, status_id)
@@ -460,7 +474,8 @@ def handle_update(update: dict) -> None:
             _handle_callback(update["callback_query"])
         elif "message" in update:
             _handle_message(update["message"])
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _note_error(f"route failed: {exc}")
         log.exception("failed to route update")
 
 
@@ -577,6 +592,10 @@ async def telegram_webhook(request: Request):
             if len(SEEN_UPDATES) > SEEN_MAX:
                 SEEN_UPDATES.clear()
                 SEEN_UPDATES.add(uid)
+    global UPDATES_TOTAL, LAST_UPDATE_AT
+    with STATS_LOCK:
+        UPDATES_TOTAL += 1
+        LAST_UPDATE_AT = time.time()
     log.info("update %s accepted (%s)", uid, "callback" if "callback_query" in update else "message")
     UPDATES.submit(handle_update, update)
     return JSONResponse({"ok": True})
@@ -594,6 +613,9 @@ async def health():
         "workers": MAX_JOBS,
         "keepalive": keepalive_enabled(),
         "uptime_s": int(time.time() - STARTED_AT),
+        "updates": UPDATES_TOTAL,
+        "last_update_age_s": (int(time.time() - LAST_UPDATE_AT) if LAST_UPDATE_AT else None),
+        "last_error": LAST_ERROR,
     })
 
 
