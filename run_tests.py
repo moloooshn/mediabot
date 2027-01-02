@@ -720,9 +720,90 @@ def t_error_translation():
     assert dl.translate_error("something weird happened").startswith("مش قادر")
 
 
+def t_multiple_urls_route_to_batch():
+    tg = fresh_bot()
+    captured = []
+    orig = botmod.enqueue
+    botmod.enqueue = lambda *args: captured.append(args)
+    try:
+        botmod.handle_update({"message": make_msg(
+            "اتفضل https://youtu.be/first?t=2. https://www.tiktok.com/@x/video/2 "
+            "https://example.org/file"
+        )})
+    finally:
+        botmod.enqueue = orig
+    assert len(captured) == 1, captured
+    assert captured[0][2] == [
+        "https://youtu.be/first?t=2",
+        "https://www.tiktok.com/@x/video/2",
+    ], captured
+    assert captured[0][3] == "video"
+    assert any("1 لينك مش مدعوم" in text for text in tg.texts_of("send_message"))
+
+
+def t_batch_sends_each_video_in_order_after_failure():
+    tg = fresh_bot()
+    old_fetch, old_limit = dl.fetch, botmod.DAILY_LIMIT
+    botmod.DAILY_LIMIT = 0
+    attempted = []
+
+    def fake_fetch(url, **kwargs):
+        attempted.append(url)
+        if url.endswith("bad"):
+            raise dl.UserError("لينك فشل")
+        workdir = tempfile.mkdtemp()
+        path = os.path.join(workdir, "video.mp4")
+        with open(path, "wb") as media_file:
+            media_file.write(b"video")
+        return [dl.Media(path=path, kind="video", title=url, source_url=url)]
+
+    dl.fetch = fake_fetch
+    botmod.USER_ACTIVE[7] = 1
+    urls = ["https://youtu.be/one", "https://youtu.be/bad", "https://youtu.be/three"]
+    try:
+        botmod.run_batch(7, 7, urls, "video")
+    finally:
+        dl.fetch, botmod.DAILY_LIMIT = old_fetch, old_limit
+    sent = [call[1]["caption"] for call in tg.calls if call[0] == "send_video"]
+    assert attempted == urls, attempted
+    assert sent == [urls[0], urls[2]], sent
+    assert any("❌ لينك فشل" in text for text in tg.texts_of("edit_message"))
+    assert botmod.USER_ACTIVE.get(7, 0) == 0
+
+
+def t_batch_continues_after_item_failure():
+    tg = fresh_bot()
+    old_run, old_limit = botmod.run_job, botmod.DAILY_LIMIT
+    called = []
+    botmod.DAILY_LIMIT = 0
+
+    def fake_run(chat_id, user_id, url, mode, strategy="auto", release_slot=True):
+        called.append((url, release_slot))
+        if url.endswith("bad"):
+            raise RuntimeError("one link failed")
+
+    botmod.run_job = fake_run
+    botmod.USER_ACTIVE[7] = 1
+    try:
+        botmod.run_batch(7, 7, ["https://youtu.be/bad", "https://youtu.be/good"], "video")
+    finally:
+        botmod.run_job, botmod.DAILY_LIMIT = old_run, old_limit
+    assert called == [
+        ("https://youtu.be/bad", False),
+        ("https://youtu.be/good", False),
+    ], called
+    assert botmod.USER_ACTIVE.get(7, 0) == 0
+    assert any(text == texts.GENERIC_ERROR for text in tg.texts_of("send_message"))
+
+
 def t_extract_url():
     assert botmod.extract_url("خد https://youtu.be/abc?t=1.") == "https://youtu.be/abc?t=1"
     assert botmod.extract_url("مفيش لينك") is None
+    assert botmod.extract_urls("https://youtu.be/1, https://youtu.be/2") == [
+        "https://youtu.be/1", "https://youtu.be/2"
+    ]
+    assert botmod.is_supported("https://m.youtube.com/watch?v=1")
+    assert not botmod.is_supported("https://youtube.com.attacker.example/watch?v=1")
 
 
 def t_webhook_secret():
@@ -815,6 +896,9 @@ TESTS = [
     ("direct link pick", t_direct_link_pick),
     ("error translation", t_error_translation),
     ("url extraction", t_extract_url),
+    ("multiple URLs route to one ordered batch", t_multiple_urls_route_to_batch),
+    ("batch sends each video in order after a link fails", t_batch_sends_each_video_in_order_after_failure),
+    ("batch continues after unexpected item failure", t_batch_continues_after_item_failure),
     ("webhook secret enforced", t_webhook_secret),
     ("health endpoint", t_health),
     ("startup keeps pending updates", t_webhook_keeps_pending),

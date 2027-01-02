@@ -16,6 +16,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -59,10 +60,10 @@ USAGE_LOCK = threading.Lock()
 
 MEMBERSHIP: dict[int, tuple[Optional[bool], float]] = {}
 MEMBERSHIP_TTL = int(os.getenv("MEMBERSHIP_TTL_SECONDS", "600"))
-GATE_PENDING: dict[int, tuple[str, str]] = {}
+GATE_PENDING: dict[int, tuple[str | list[str], str]] = {}
 GATE_WARNED: set[int] = set()
 
-URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>\"',،؛]+", re.IGNORECASE)
 SUPPORTED_HOSTS = (
     "youtube.com", "youtu.be", "youtube-nocookie.com",
     "instagram.com", "instagr.am",
@@ -179,16 +180,23 @@ app = FastAPI(title="mediabot", docs_url=None, redoc_url=None)
 
 # ------------------------------------------------------------------ helpers
 
+def extract_urls(text: str) -> list[str]:
+    """Return every URL in message order, trimming trailing punctuation."""
+    return [match.group(0).rstrip(").,،؛»\"'") for match in URL_RE.finditer(text or "")]
+
+
 def extract_url(text: str) -> Optional[str]:
-    match = URL_RE.search(text or "")
-    if not match:
-        return None
-    return match.group(0).rstrip(").,،؛»\"")
+    urls = extract_urls(text)
+    return urls[0] if urls else None
 
 
 def is_supported(url: str) -> bool:
-    low = url.lower()
-    return any(host in low for host in SUPPORTED_HOSTS)
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith("." + domain)
+               for domain in SUPPORTED_HOSTS)
 
 
 def _human_size(num: int) -> str:
@@ -364,7 +372,8 @@ def send_media(chat_id: int, medias: list[dl.Media], with_mp3_button: bool = Tru
 
 # ------------------------------------------------------------------ job
 
-def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "auto") -> None:
+def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "auto",
+            release_slot: bool = True) -> None:
     started_at = time.time()
     status_id = None
     workdir = None
@@ -481,14 +490,36 @@ def run_job(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
         except TelegramError:
             pass
     finally:
-        _free(user_id)
+        if release_slot:
+            _free(user_id)
         if workdir:
             shutil.rmtree(workdir, ignore_errors=True)
         elif os.getenv("TMPDIR"):
             pass
 
 
-def enqueue(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "auto") -> None:
+def run_batch(chat_id: int, user_id: int, urls: list[str], mode: str,
+              strategy: str = "auto") -> None:
+    """Run links in order, releasing each item before starting the next."""
+    try:
+        for url in urls:
+            if DAILY_LIMIT > 0 and quota_left(user_id) <= 0:
+                TG.send_message(chat_id, texts.DAILY_LIMIT.format(limit=DAILY_LIMIT))
+                break
+            try:
+                run_job(chat_id, user_id, url, mode, strategy, release_slot=False)
+            except Exception as exc:  # noqa: BLE001 - isolate unexpected per-link failures
+                log.exception("batch item failed for %s: %s", url, exc)
+                try:
+                    TG.send_message(chat_id, texts.GENERIC_ERROR)
+                except TelegramError:
+                    pass
+    finally:
+        _free(user_id)
+
+
+def enqueue(chat_id: int, user_id: int, url: str | list[str], mode: str,
+            strategy: str = "auto") -> None:
     if gate_enabled():
         state = check_membership(user_id)
         if state is False:
@@ -506,7 +537,8 @@ def enqueue(chat_id: int, user_id: int, url: str, mode: str, strategy: str = "au
     if not _slot(user_id):
         TG.send_message(chat_id, texts.QUEUED.format(n=MAX_PER_USER))
         return
-    JOBS.submit(run_job, chat_id, user_id, url, mode, strategy)
+    JOBS.submit(run_batch if isinstance(url, list) else run_job,
+                chat_id, user_id, url, mode, strategy)
 
 
 # ------------------------------------------------------------------ routing
@@ -596,20 +628,28 @@ def _handle_message(msg: dict) -> None:
         mode = "audio"
         text = text[len(text.split()[0]):].strip()
 
-    url = extract_url(text)
-    if not url and msg.get("reply_to_message"):
-        url = extract_url((msg["reply_to_message"].get("text") or ""))
-        if url and mode == "video":
+    urls = extract_urls(text)
+    if not urls and msg.get("reply_to_message"):
+        urls = extract_urls((msg["reply_to_message"].get("text") or ""))
+        if urls and mode == "video":
             mode = "audio"
 
-    if not url:
+    if not urls:
         TG.send_message(chat_id, texts.NO_URL)
         return
-    if not is_supported(url):
+
+    valid_urls = [url for url in urls if is_supported(url)]
+    unsupported_count = len(urls) - len(valid_urls)
+    if not valid_urls:
         TG.send_message(chat_id, texts.UNSUPPORTED)
         return
+    if unsupported_count:
+        TG.send_message(
+            chat_id, texts.UNSUPPORTED_SKIPPED.format(count=unsupported_count)
+        )
 
-    enqueue(chat_id, user_id, url, mode)
+    enqueue(chat_id, user_id,
+            valid_urls[0] if len(valid_urls) == 1 else valid_urls, mode)
 
 
 # ------------------------------------------------------------------ web app
